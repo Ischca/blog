@@ -1,5 +1,5 @@
 declare module "troika-three-text" {
-  import type { ColorRepresentation, Material, Mesh } from "three";
+  import type { ColorRepresentation, Material, Mesh, Texture } from "three";
 
   export class Text extends Mesh {
     text: string;
@@ -36,6 +36,11 @@ declare module "troika-three-text" {
     gpuAccelerateSDF: boolean;
     textRenderInfo: {
       blockBounds: [number, number, number, number];
+      /** [minX, minY, maxX, maxY] for each glyph quad. */
+      glyphBounds: Float32Array;
+      /** The shared signed-distance atlas the glyphs sample. */
+      sdfTexture: Texture;
+      sdfGlyphSize: number;
     } | null;
     createDerivedMaterial(baseMaterial: Material): Material;
     sync(callback?: () => void): void;

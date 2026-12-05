@@ -5,6 +5,7 @@ import type {
   MeshBasicMaterial,
   OrthographicCamera,
   Scene,
+  Texture,
   Vector2,
   WebGLRenderer,
 } from "three";
@@ -68,6 +69,18 @@ export type PhysicalInkTextRendererOptions = {
   paperRelief?: CanvasImageSource;
   maxDevicePixelRatio?: number;
   onInvalidate?: () => void;
+};
+
+/** What the verso's inspector can read from the text renderer. */
+export type InkTextInspection = {
+  /** Text runs drawn in the last frame. */
+  runs: number;
+  /** Glyph quads drawn in the last frame. */
+  glyphs: number;
+  /** Troika's signed-distance atlases, one canvas per glyph size. */
+  atlases: { glyphSize: number; canvas: HTMLCanvasElement }[];
+  fonts: { family: string; weight: number; italic: boolean; url: string }[];
+  output: { width: number; height: number; dpr: number };
 };
 
 type InkUniforms = {
@@ -371,6 +384,81 @@ export class PhysicalInkTextRenderer {
       if (mesh.userData.inkQueuedFrame !== this.frameSerial) mesh.visible = false;
     });
     this.renderer.render(this.scene, this.camera);
+  }
+
+  /** A snapshot of the last frame, read from the meshes rather than restated. */
+  inspect(): InkTextInspection {
+    let runs = 0;
+    let glyphs = 0;
+    const atlases = new Map<number, HTMLCanvasElement>();
+    this.meshes.forEach((mesh) => {
+      const info = mesh.textRenderInfo;
+      if (!mesh.visible || !info) return;
+      runs += 1;
+      glyphs += info.glyphBounds.length / 4;
+      if (info.sdfTexture && !atlases.has(info.sdfGlyphSize)) {
+        const atlas = this.readAtlas(info.sdfTexture);
+        if (atlas) atlases.set(info.sdfGlyphSize, atlas);
+      }
+    });
+    return {
+      runs,
+      glyphs,
+      atlases: [...atlases].sort(([left], [right]) => right - left).map(([glyphSize, canvas]) => ({ glyphSize, canvas })),
+      fonts: this.fontFaces.map((face) => ({ family: face.family, weight: face.weight, italic: face.italic, url: face.url })),
+      output: { width: this.canvas.width, height: this.canvas.height, dpr: this.dpr },
+    };
+  }
+
+  /**
+   * Reads an SDF atlas back from the GPU. Troika generates the fields in a
+   * WebGL canvas that does not keep its drawing buffer, so the canvas itself
+   * may already be blank; the uploaded texture is the complete atlas.
+   */
+  private readAtlas(texture: Texture): HTMLCanvasElement | null {
+    const image = texture.image as { width?: number; height?: number } | undefined;
+    const width = image?.width ?? 0;
+    const height = image?.height ?? 0;
+    if (!this.available || width === 0 || height === 0 || typeof document === "undefined") return null;
+    const three = this.three;
+    const target = new three.WebGLRenderTarget(width, height, { depthBuffer: false });
+    const material = new three.ShaderMaterial({
+      uniforms: { atlas: { value: texture } },
+      vertexShader: "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+      fragmentShader: "uniform sampler2D atlas; varying vec2 vUv; void main() { gl_FragColor = texture2D(atlas, vUv); }",
+      depthTest: false,
+      depthWrite: false,
+    });
+    const quad = new three.Mesh(new three.PlaneGeometry(2, 2), material);
+    const scene = new three.Scene();
+    scene.add(quad);
+    const camera = new three.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const previousTarget = this.renderer.getRenderTarget();
+    const pixels = new Uint8Array(width * height * 4);
+    try {
+      this.renderer.setRenderTarget(target);
+      this.renderer.clear();
+      this.renderer.render(scene, camera);
+      this.renderer.readRenderTargetPixels(target, 0, 0, width, height, pixels);
+    } finally {
+      this.renderer.setRenderTarget(previousTarget);
+      target.dispose();
+      material.dispose();
+      quad.geometry.dispose();
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+    const output = context.createImageData(width, height);
+    // GL rows run bottom-up.
+    for (let row = 0; row < height; row += 1) {
+      const from = (height - 1 - row) * width * 4;
+      output.data.set(pixels.subarray(from, from + width * 4), row * width * 4);
+    }
+    context.putImageData(output, 0, 0);
+    return canvas;
   }
 
   draw(runs: readonly PhysicalInkTextRun[]): void {

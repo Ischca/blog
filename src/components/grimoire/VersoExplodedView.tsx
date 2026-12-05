@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  BufferGeometry,
   CanvasTexture,
+  FogExp2,
   Group,
+  LineBasicMaterial,
+  LineLoop,
   Mesh,
   MeshBasicMaterial,
   PerspectiveCamera,
@@ -10,73 +14,133 @@ import type {
   PointsMaterial,
   Raycaster,
   Scene,
+  Texture,
   Vector2,
   WebGLRenderer,
 } from "three";
 import type { Locale } from "../../content/site";
+import { LayerInspector } from "./LayerInspector";
+import { ParchmentSection } from "./ParchmentSection";
+import {
+  VersoPipelineView,
+  type Bilingual,
+  type NodeId,
+  type SourceFile,
+  type VersoPipeline,
+  type VisualLayerSet,
+} from "./VersoPipelineView";
 
 export type VersoPhase = "priming" | "entering" | "active" | "recalling" | "closing";
 
-export type VersoTracePoint = {
-  x: number;
-  y: number;
-};
+/**
+ * How long the turn into the verso and each part of the way back last, in
+ * milliseconds. The turn about the octagram takes its time: the octagram's
+ * moments are meant to be slow.
+ */
+export const VERSO_TIMINGS = { entering: 4200, recalling: 2400, closing: 2000 } as const;
 
 type Props = {
   phase: VersoPhase;
   locale: Locale;
   activeChapter: number;
-  surfaceCanvas: HTMLCanvasElement | null;
-  albedoCanvas: HTMLCanvasElement | null;
-  heightCanvas: HTMLCanvasElement | null;
-  inkCanvas: HTMLCanvasElement | null;
-  absorptionCanvas: HTMLCanvasElement | null;
-  glyphCanvas: HTMLCanvasElement | null;
-  trace: readonly VersoTracePoint[];
+  /** The page's buffers, renderers and its visual layers. */
+  pipeline: VersoPipeline | null;
+  /**
+   * When the page turns, in milliseconds from the octagram's completion. The
+   * page keeps changing until then, so its composite is taken again just
+   * before.
+   */
+  turnAt: number;
+  /** Called once the sheets are on the GPU and the shaders compiled, so the turn can start. */
+  onPrimed?: () => void;
   onReturn: () => void;
 };
 
 type Runtime = typeof import("three");
 
-type LayerKind = "output" | "resource" | "resource-group" | "runtime" | "capture" | "schematic";
-type HeightInspectionMode = "raw" | "enhanced" | "shaded";
+type LayerId = "desk" | "vellum" | "relief" | "fibres" | "lettering" | "ornaments" | "sigil" | "reader" | "light" | "composite";
+
+/** What opening a layer shows. */
+type LayerDetail =
+  | { kind: "pipeline"; node: NodeId }
+  | { kind: "section" }
+  | { kind: "inspect"; technical: string; code: { file: SourceFile; symbol: string } };
 
 type LayerDefinition = {
-  id: string;
+  id: LayerId;
+  /** The layer's name on its plane and in the list. */
   title: string;
-  subtitle: string;
-  kind: LayerKind;
+  name: Bilingual;
+  note: Bilingual;
   color: string;
-  lines: readonly string[];
-  render: "surface" | "vellum" | "height" | "ink" | "glyph" | "state" | "trace" | "source";
-  evidence: string;
-  detail: {
-    ja: string;
-    en: string;
-    metrics: readonly (readonly [string, string])[];
-    pipeline: readonly string[];
-    code: readonly string[];
-  };
+  /** The opaque sheets at the bottom of the stack; the rest are transparent. */
+  opaque: boolean;
+  detail: LayerDetail;
 };
+
+/** Where a sheet has something drawn, at a coarse resolution, for pointing. */
+type HitMap = { width: number; height: number; alpha: Uint8ClampedArray };
+
+/** The tab in a sheet's top left corner, as a share of the sheet's size. */
+type LabelBand = { u: number; v: number };
 
 type LayerMesh = Mesh<PlaneGeometry, MeshBasicMaterial> & {
   userData: {
     layerIndex: number;
-    homeX: number;
-    homeY: number;
     offsetX: number;
     offsetY: number;
     offsetZ: number;
+    /** How far the sheet has risen out of the stack, from 0 to 1. */
+    lift: number;
   };
 };
+
+type TabMesh = Mesh<PlaneGeometry, MeshBasicMaterial>;
+
+/** Where the stack rests in the space, and how it is turned. */
+type StackPose = { x: number; y: number; z: number; rx: number; ry: number; rz: number; scale: number };
 
 type SceneRuntime = {
   renderer: WebGLRenderer;
   scene: Scene;
+  fog: FogExp2;
   camera: PerspectiveCamera;
   group: Group;
   layers: LayerMesh[];
+  outlines: LineLoop<BufferGeometry, LineBasicMaterial>[];
+  /** Each sheet's numbered tab, drawn just after its sheet so it can fade on its own. */
+  tabs: TabMesh[];
   textures: CanvasTexture[];
+  /** Every texture the scene needs on the GPU before the page turns. */
+  uploads: Texture[];
+  /** The stack at rest, and the scale at which one sheet exactly fills the view. */
+  restPose: StackPose;
+  matchedPose: StackPose;
+  /**
+   * The completed octagram on the sheets: where it lies on a sheet, which
+   * sheet carries it, and the direction from it to the camera when the stack
+   * faces the reader.
+   */
+  octagram: {
+    x: number;
+    y: number;
+    index: number;
+    sight: { x: number; y: number; z: number };
+  };
+  /**
+   * How much of the lit composite, the page with the octagram's effect on
+   * it, still shows over the plain one, from 1 to 0.
+   */
+  afterglow: { value: number };
+  /** Draws the lit composite's texture again after retakeComposite. */
+  refreshLit: () => void;
+  /** Read from a sheet the first time the pointer needs it, not while the burst plays. */
+  hitMapFor: (index: number) => HitMap | null;
+  labelBands: LabelBand[];
+  /** One step up the stack, in the stack's own axes. */
+  step: { x: number; y: number; z: number };
+  /** Draws a sheet again after its layer's image has changed. */
+  refreshSheet: (id: LayerId) => void;
   stars: Points;
   starMaterial: PointsMaterial;
   raycaster: Raycaster;
@@ -84,270 +148,281 @@ type SceneRuntime = {
   dispose: () => void;
 };
 
-type LayerSources = {
-  surface: HTMLCanvasElement;
-  albedo: HTMLCanvasElement | null;
-  height: HTMLCanvasElement | null;
-  ink: HTMLCanvasElement | null;
-  absorption: HTMLCanvasElement | null;
-  glyph: HTMLCanvasElement | null;
-};
-
 const CYAN = "#76e8ff";
 const PALE = "#d8f8ff";
 const AMBER = "#f0b468";
 const RUST = "#b95b45";
 const INSPECTION_HOLD_MS = 1500;
+/** A landscape sheet's width; a portrait page is limited by height instead. */
+const PLANE_WIDTH = 5.6;
+/** How far a chosen sheet rises out of the stack. */
+const SHEET_LIFT = 0.34;
+/** The composite lies over the stack as a veil until it is chosen. */
+const COMPOSITE_REST = 0.42;
+const FOG_DENSITY = 0.03;
+const OUTLINE_REST = 0.34;
 
-const LAYER_KIND_LABELS: Record<LayerKind, string> = {
-  output: "RENDER OUTPUT",
-  resource: "LIVE RESOURCE",
-  "resource-group": "RESOURCE GROUP",
-  runtime: "RUNTIME STATE",
-  capture: "CAPTURED DATA",
-  schematic: "ARCHITECTURE SCHEMATIC",
-};
-
+/**
+ * The front page's visual elements, bottom to top, in the order they are
+ * stacked. Every plane shows an image drawn by the page's own code with the
+ * other elements left out; opening a layer looks at it closely.
+ */
 const LAYERS: readonly LayerDefinition[] = [
   {
-    id: "surface",
-    title: "SURFACE COMPOSITE",
-    subtitle: "FINAL WEBGL + CANVAS COMPOSITE",
-    kind: "output",
-    color: PALE,
-    lines: ["ALBEDO + RELIEF + PIGMENT", "LIVE CANVAS FRAME"],
-    render: "surface",
-    evidence: "LIVE FRAME",
-    detail: {
-      ja: "閲覧者が実際に見ていた最終フレーム。紙のalbedo・height・inkをPhysicalParchmentRendererへ渡し、同一のWebGLシェーダーで変位、法線、照明、顔料を合成する。WebGLが使えない場合だけCanvas 2Dへフォールバックする。",
-      en: "The final frame the visitor was actually viewing. Albedo, height, and ink buffers are passed to PhysicalParchmentRenderer, where one WebGL shader combines displacement, normals, lighting, and pigment. Canvas 2D is the fallback path only.",
-      metrics: [["PRIMARY", "WEBGL"], ["FALLBACK", "CANVAS 2D"], ["COLOUR", "SRGB"]],
-      pipeline: ["Build paper-fixed albedo and height buffers", "Render SDF text into the ink surface", "Apply absorption and groove masks", "Render the combined height and pigment field"],
-      code: ["parchmentRenderer.renderFrame(size, {", "  albedo: inkSurface.albedo, height: inkSurface.surface,", "  ink: inkSurface.canvas,", "});"]
-    },
+    id: "desk",
+    title: "DESK",
+    name: { ja: "机", en: "Desk" },
+    note: { ja: "紙の下の机と、紙が落とす影。", en: "The desk under the page and the shadow the page casts on it." },
+    color: CYAN,
+    opaque: true,
+    detail: { kind: "inspect", technical: "deskLayer", code: { file: "page", symbol: "deskLayer" } },
   },
   {
     id: "vellum",
-    title: "VELLUM MESH",
-    subtitle: "LIVE ALBEDO + EXACT MESH SCHEMATIC",
-    kind: "resource-group",
-    color: CYAN,
-    lines: ["112 × 84 SUBDIVISIONS", "18,816 TRIANGLES"],
-    render: "vellum",
-    evidence: "LIVE ALBEDO / TOPOLOGY SCHEMATIC",
-    detail: {
-      ja: "背景は実際にシェーダーへ渡される無照明のalbedo buffer。重ねた格子は実メッシュと同じ112×84分割を示す正確な模式図で、albedo自体に焼き込まれた線ではない。",
-      en: "The background is the unlit albedo buffer actually sent to the shader. The overlaid grid is an exact 112 × 84 topology schematic of the real mesh; it is not baked into the albedo.",
-      metrics: [["SUBDIVISIONS", "112 × 84"], ["VERTICES", "9,605"], ["TRIANGLES", "18,816"]],
-      pipeline: ["Generate the edge-masked vellum albedo", "Upload it as an sRGB texture", "Create a 112 × 84 PlaneGeometry", "Displace that geometry from the height buffer"],
-      code: ["this.geometry = new three.PlaneGeometry(2, 2, 112, 84);", "updateTexture(this.uniforms.uAlbedo.value, sources.albedo);", "displaced.z += (combinedHeight - 0.5) * uDisplacement * heightSample.a;"]
-    },
-  },
-  {
-    id: "height",
-    title: "HEIGHT BUFFER",
-    subtitle: "LIVE uHeight TEXTURE",
-    kind: "resource",
-    color: CYAN,
-    lines: ["R = PAPER HEIGHT", "A = PAPER MASK"],
-    render: "height",
-    evidence: "LIVE RESOURCE / RAW",
-    detail: {
-      ja: "GPUへuHeightとして渡す実際のCanvas texture。R channelが紙の高さ、A channelが紙面mask。法線画像は保存せず、この高さを隣接4点でサンプリングし、最終段でink alphaの画面微分を加えて法線を再構築する。",
-      en: "The actual Canvas texture uploaded as uHeight. Its R channel stores paper height and A stores the paper mask. No normal map is stored: four neighbouring height samples are combined with screen derivatives of ink alpha at the final shading stage.",
-      metrics: [["R CHANNEL", "HEIGHT"], ["A CHANNEL", "PAPER MASK"], ["DISPLACE", "0.062"]],
-      pipeline: ["Build broad thickness and fold values", "Blend in photographic micro-relief", "Sample four neighbouring heights in the shader", "Add the ink gradient and normalize"],
-      code: ["float heightL = paperHeightAt(vSurfaceUv - vec2(uTexel.x, 0.0), centerHeight);", "float combinedGradientX = (heightL - heightR) + dFdx(inkMask) * uInkDepth * 2.0;", "vec3 surfaceNormal = normalize(vec3(combinedGradientX * uReliefStrength, combinedGradientY * uReliefStrength, 1.0));"]
-    },
-  },
-  {
-    id: "ink",
-    title: "PHYSICAL INK",
-    subtitle: "LIVE PIGMENT + ABSORPTION BUFFERS",
-    kind: "resource-group",
-    color: AMBER,
-    lines: ["PAPER HEIGHT − INK DEPTH", "CAPILLARY UPTAKE"],
-    render: "ink",
-    evidence: "02 LIVE BUFFERS",
-    detail: {
-      ja: "左が実際のpigment alpha、右が紙に固定されたabsorption mask。手描き線の幅は入力pressure・速度・ペン角度から計算し、文字はrun単位のpressure/absorptionを受ける。最終的な凹みはink alpha×0.052として紙の高さから引かれる。",
-      en: "Left is the actual pigment alpha; right is the paper-fixed absorption mask. Hand-drawn width uses input pressure, speed, and nib angle, while text receives pressure and absorption per text run. Final depth subtracts ink alpha × 0.052 from paper height.",
-      metrics: [["INK DEPTH", "0.052"], ["USER NIB", "0.68–2.65 PX"], ["MASK", "PAPER-FIXED"]],
-      pipeline: ["Rasterize static text and user strokes", "Erase pigment through the relief-derived absorption mask", "Apply darker deposits from paper grooves", "Mix lit pigment into the shared surface shader"],
-      code: ["targetWidth = clamp(0.68, nibContact * speed * (0.88 + pressure * 0.22), 2.65);", "inkContext.globalCompositeOperation = \"destination-out\";", "inkContext.drawImage(inkSurface.absorption, 0, 0);"]
-    },
-  },
-  {
-    id: "glyphs",
-    title: "SDF GLYPHS",
-    subtitle: "LIVE TROIKA GPU OUTPUT",
-    kind: "resource",
+    title: "VELLUM",
+    name: { ja: "羊皮紙", en: "Vellum" },
+    note: { ja: "写真から作った紙の色と模様。光を当てる前の状態。", en: "The paper's colour and grain, made from a photograph, before any light." },
     color: PALE,
-    lines: ["FONT → SDF → PRESSURE MASK", "YUJI / IM FELL"],
-    render: "glyph",
-    evidence: "LIVE GPU OUTPUT",
-    detail: {
-      ja: "Troikaが生成した実際のSDF文字出力。glyph coverageへrun単位のpressureとabsorption、同じ紙のrelief sampleを適用した後、その結果をink bufferへ合成する。凹みと最終照明は、次段のPhysicalParchmentRendererが担う。",
-      en: "The actual SDF text output produced by Troika. Glyph coverage receives per-run pressure and absorption plus samples from the shared paper relief before entering the ink buffer. PhysicalParchmentRenderer applies depth and final lighting afterward.",
-      metrics: [["SDF GLYPH", "128 PX"], ["MAX DPR", "2"], ["FONTS", "LOCAL WOFF"]],
-      pipeline: ["Select a local subset font for the run", "Generate and retain Troika SDF meshes", "Modulate coverage with run pressure and paper uptake", "Composite the GPU result into the pigment buffer"],
-      code: ["mesh.gpuAccelerateSDF = true;", "mesh.sdfGlyphSize = run.size >= 22 ? 128 : 64;", "const textCanvas = textRenderer.renderFrame(gpuText.runs, size, inkSurface.surface);"]
-    },
+    opaque: true,
+    detail: { kind: "pipeline", node: "albedo" },
   },
   {
-    id: "scroll",
-    title: "SCROLL STATE",
-    subtitle: "PALIMPSEST TIMELINE",
-    kind: "runtime",
+    id: "relief",
+    title: "RELIEF",
+    name: { ja: "起伏の陰影", en: "Relief" },
+    note: { ja: "紙の高さから生まれる光と影だけ。紙を無地にしてインクを抜き、表と同じシェーダーで描いたもの。", en: "Only the light and shadow of the paper's height: the same shader as the page, with plain paper and no ink." },
     color: CYAN,
-    lines: ["SCROLL → PHASE → SECTION", "120 QUANTIZED STEPS"],
-    render: "state",
-    evidence: "SECTION STATE / STATE-MACHINE SCHEMATIC",
-    detail: {
-      ja: "単一の描画面上でプロフィールの各セクションを切り替える時間軸。スクロール量を現在のセクション、局所進行度、前後の描画状態へ変換する。",
-      en: "A timeline that transitions between portfolio sections on one drawing surface. Scroll distance becomes the active section, local progress, and a pair of adjoining render states.",
-      metrics: [["SECTIONS", "05"], ["STEPS", "120"], ["EASING", "SMOOTHSTEP"]],
-      pipeline: ["Normalize travel through the sticky section", "Resolve the current and next sections", "Apply smoothstep after the first 14%", "Quantize the transition to increments of 1/120"],
-      code: ["const position = scrollProgress * (VIEW_IDS.length - 1);", "const rawTransitionProgress = smoothstep(0.14, 0.98, local);", "const transitionProgress = Math.round(rawTransitionProgress * 120) / 120;"]
-    },
+    opaque: true,
+    detail: { kind: "section" },
   },
   {
-    id: "ritual",
-    title: "RITUAL TRACE",
-    subtitle: "GESTURE RECOGNITION",
-    kind: "capture",
+    id: "fibres",
+    title: "FIBRES",
+    name: { ja: "にじみと溝", en: "Fibres" },
+    note: { ja: "インクで塗りつぶした面に、紙の吸い込みと溝を当てたもの。インクが繊維に吸われる所と、溜まって濃くなる所が分かる。", en: "A solid coat of ink put through the paper's absorption and grooves: where fibres drink the ink and where it pools darker." },
+    color: AMBER,
+    opaque: false,
+    detail: { kind: "pipeline", node: "absorption" },
+  },
+  {
+    id: "lettering",
+    title: "LETTERING",
+    name: { ja: "文字", en: "Lettering" },
+    note: { ja: "本文と見出しの文字。Troika が文字の距離場から GPU で描く。", en: "The body text and headings, drawn on the GPU by Troika from glyph distance fields." },
+    color: PALE,
+    opaque: false,
+    detail: { kind: "pipeline", node: "glyph" },
+  },
+  {
+    id: "ornaments",
+    title: "ORNAMENTS",
+    name: { ja: "装飾", en: "Ornaments" },
+    note: { ja: "罫線、花形の飾り、印章などの手描きの図形。インクから文字を抜いたもの。", en: "Rules, fleurons, seals and other drawn figures: the ink with the lettering taken out." },
+    color: AMBER,
+    opaque: false,
+    detail: { kind: "inspect", technical: "drawFleuron", code: { file: "page", symbol: "drawFleuron" } },
+  },
+  {
+    id: "sigil",
+    title: "SIGIL",
+    name: { ja: "魔法陣", en: "Sigil" },
+    note: { ja: "八芒星と、周りの呪文の文字。", en: "The octagram and the words around it." },
     color: RUST,
-    lines: ["MULTI-STROKE OCTAGRAM", "TOLERANCE-SAMPLED PATH"],
-    render: "trace",
-    evidence: "CAPTURED INPUT",
-    detail: {
-      ja: "実際に完成判定を通過した筆画の記録。円の閉路を検出した後、画面pixel空間で交差八芒星の8線分を6区間ずつに分け、複数筆画を合算して許容距離内のcoverageを検証する。",
-      en: "The strokes that actually passed completion. After circle detection, the crossed octagram's eight segments are divided into six bins in screen-pixel space; coverage accumulates across multiple strokes within a bounded tolerance.",
-      metrics: [["SEGMENTS", "8 × 6 BINS"], ["TOLERANCE", "6–11 PX"], ["COVERAGE", "> 72%"]],
-      pipeline: ["Detect a sufficiently closed circle", "Reveal the crossed guide", "Accumulate segment coverage", "Trigger completion only after full tracing"],
-      code: ["const tolerance = clamp(6, radius * 0.09, 11);", "const binsPerSegment = 6;", "return substantiallyTraced === coverage.length && totalCoverage > 0.72;"]
-    },
+    opaque: false,
+    detail: { kind: "inspect", technical: "drawMagic", code: { file: "page", symbol: "drawMagic" } },
   },
   {
-    id: "source",
-    title: "SOURCE GRAPH",
-    subtitle: "EXECUTION STRUCTURE",
-    kind: "schematic",
-    color: CYAN,
-    lines: ["ASTRO → REACT → THREE.JS", "TROIKA + GLSL + CANVAS"],
-    render: "source",
-    evidence: "ARCHITECTURE SCHEMATIC",
-    detail: {
-      ja: "実行構造を示す模式図。Astroが日英の静的HTMLを生成し、React islandはclient:loadでhydrateされる。ThreeとTroikaはhydrate後に非同期importされ、紙面用の二つのGPU rendererの初期化に使われる。隠しインタラクションの完了を待って読み込む構成ではない。",
-      en: "A schematic of the real execution structure. Astro emits bilingual static HTML and the React island hydrates with client:load. Three and Troika are asynchronously imported after hydration to initialize the two surface GPU renderers; loading does not wait for the optional hidden interaction.",
-      metrics: [["SHELL", "ASTRO STATIC"], ["HYDRATION", "CLIENT:LOAD"], ["SURFACE GPU", "02 RENDERERS"]],
-      pipeline: ["Astro generates /ja and /en HTML", "React hydrates the interactive portfolio", "PhysicalInkTextRenderer imports Three and Troika", "PhysicalParchmentRenderer imports Three and composites the surface"],
-      code: ["<CanvasGrimoireExperience client:load />", "const [three, troika] = await Promise.all([import(\"three\"), import(\"troika-three-text\")]);", "const physicalSurface = parchmentRenderer.renderFrame(size, sources);"]
-    },
+    id: "reader",
+    title: "READER'S INK",
+    name: { ja: "読者のインク", en: "Reader's ink" },
+    note: { ja: "見ている人が描いた円、なぞった八芒星の線、クリックの点。", en: "The circle the reader drew, the chords they traced and any dots they left." },
+    color: AMBER,
+    opaque: false,
+    detail: { kind: "inspect", technical: "drawInkStroke", code: { file: "page", symbol: "drawInkStroke" } },
   },
-] as const;
+  {
+    id: "light",
+    title: "LIGHT",
+    name: { ja: "光と誘い", en: "Light" },
+    note: { ja: "なぞるときの光と、スクロールの矢印と円の誘い。", en: "The light that runs along the chords, and the scroll arrow and circle the page suggests." },
+    color: AMBER,
+    opaque: false,
+    detail: { kind: "inspect", technical: "drawTracingHint", code: { file: "page", symbol: "drawTracingHint" } },
+  },
+  {
+    id: "composite",
+    title: "COMPOSITE",
+    name: { ja: "完成", en: "Composite" },
+    note: { ja: "表に見えていた絵。下の層を重ねたもの。", en: "The page as the reader saw it: every layer below, stacked." },
+    color: PALE,
+    opaque: false,
+    detail: { kind: "pipeline", node: "surface" },
+  },
+];
 
 const COPY = {
   ja: {
-    title: "RUNTIME / LIVE STRUCTURE",
-    eyebrow: "ポートフォリオを構成する実行レイヤー",
-    instruction: "空間をドラッグして回転 · レイヤーを長押しして検査 · スクロールで分解幅を変更",
+    title: "LAYER STACK",
+    eyebrow: "表の画面を重ねて作っている10枚の層",
+    instruction: "空間をドラッグして回転 · 層を長押しして開く · スクロールで重なりの間隔を変更",
     return: "RETURN TO SURFACE",
     recalling: "RECALLING LAYERS",
     chapter: "SECTION",
-    layer: "ACTIVE NODE",
-    hold: "HOLD TO INSPECT",
-    inspect: "LAYER INSPECTION",
-    pipeline: "PROCESS TRACE",
+    layer: "LAYER",
+    hold: "HOLD TO OPEN",
     release: "BACK TO ALL LAYERS",
-    focus: "ISOLATED NODE / 2D INSPECTION",
-    inspectHelp: "ドラッグで移動 · ホイール／ピンチで拡縮 · ダブルクリックでリセット",
-    heightProbe: "カーソル位置の高さと派生法線を解析",
+    index: "層",
+    open: "この層を開く",
+    unavailable: "この環境では描けない層",
   },
   en: {
-    title: "RUNTIME / LIVE STRUCTURE",
-    eyebrow: "RUNTIME LAYERS OF THIS PORTFOLIO",
-    instruction: "DRAG SPACE TO ORBIT · HOLD A LAYER TO INSPECT · SCROLL TO EXPLODE",
+    title: "LAYER STACK",
+    eyebrow: "The ten layers the front page is stacked from",
+    instruction: "DRAG SPACE TO ORBIT · HOLD A LAYER TO OPEN · SCROLL TO SPREAD",
     return: "RETURN TO SURFACE",
     recalling: "RECALLING LAYERS",
     chapter: "SECTION",
-    layer: "ACTIVE NODE",
-    hold: "HOLD TO INSPECT",
-    inspect: "LAYER INSPECTION",
-    pipeline: "PROCESS TRACE",
+    layer: "LAYER",
+    hold: "HOLD TO OPEN",
     release: "BACK TO ALL LAYERS",
-    focus: "ISOLATED NODE / 2D INSPECTION",
-    inspectHelp: "DRAG TO PAN · SCROLL / PINCH TO ZOOM · DOUBLE-CLICK TO RESET",
-    heightProbe: "PROBE HEIGHT AND DERIVED NORMAL AT THE CURSOR",
+    index: "LAYERS",
+    open: "OPEN THIS LAYER",
+    unavailable: "Not drawn in this browser",
   },
 } as const;
 
+/** The image each layer shows, from the page's own drawing. */
+function layerImage(layers: VisualLayerSet, id: LayerId): HTMLCanvasElement | null {
+  switch (id) {
+    case "desk": return layers.desk;
+    case "vellum": return layers.vellum;
+    case "relief": return layers.relief;
+    case "fibres": return layers.fibres;
+    case "lettering": return layers.lettering;
+    case "ornaments": return layers.ornaments;
+    case "sigil": return layers.sigil;
+    case "reader": return layers.readerInk;
+    case "light": return layers.light;
+    case "composite": return layers.composite;
+  }
+}
+
 const CHAPTERS = ["PROFILE", "PRODUCTS", "SERVICES", "EXPERIENCE", "CONTACT"];
+
+type VersoRenderer = { renderer: WebGLRenderer; canvas: HTMLCanvasElement };
+let preparedRenderer: Promise<VersoRenderer | null> | null = null;
+
+/**
+ * Creates the verso's WebGL context ahead of time. Creating a context waits
+ * on the GPU process, so the page calls this from a quiet moment while the
+ * reader traces the octagram, rather than during the burst that follows.
+ */
+export function prepareVersoRenderer() {
+  preparedRenderer ??= import("three").then(createRenderer, () => null);
+  return preparedRenderer;
+}
+
+function takeVersoRenderer(three: Runtime) {
+  const prepared = preparedRenderer;
+  preparedRenderer = null;
+  return prepared ?? Promise.resolve(createRenderer(three));
+}
+
+/** While the page turns into the verso and back, a lower resolution is enough. */
+function settlingPixelRatio() {
+  return Math.min(window.devicePixelRatio || 1, 1.25);
+}
+
+function createRenderer(three: Runtime): VersoRenderer | null {
+  const canvas = document.createElement("canvas");
+  canvas.className = "verso-exploded-canvas";
+  canvas.setAttribute("aria-hidden", "true");
+  try {
+    const renderer = new three.WebGLRenderer({
+      canvas,
+      alpha: true,
+      antialias: window.devicePixelRatio <= 1.5,
+      powerPreference: "high-performance",
+    });
+    renderer.setClearColor(0x02070b, 1);
+    renderer.outputColorSpace = three.SRGBColorSpace;
+    // Asking for a shader's log waits for the GPU to finish everything queued
+    // before it, which during the burst is most of a frame; these shaders are
+    // three.js's own and do not change.
+    renderer.debug.checkShaderErrors = false;
+    // So do the first questions about extensions, and the first sizing of the
+    // drawing buffer: all asked here, while the page is quiet. three.js keeps
+    // the answers.
+    renderer.capabilities.getMaxAnisotropy();
+    renderer.extensions.get("KHR_parallel_shader_compile");
+    renderer.setDrawingBufferSize(window.innerWidth, window.innerHeight, settlingPixelRatio());
+    return { renderer, canvas };
+  } catch {
+    return null;
+  }
+}
 
 export function VersoExplodedView({
   phase,
   locale,
   activeChapter,
-  surfaceCanvas,
-  albedoCanvas,
-  heightCanvas,
-  inkCanvas,
-  absorptionCanvas,
-  glyphCanvas,
-  trace,
+  pipeline,
+  turnAt,
+  onPrimed,
   onReturn,
 }: Props) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const turnAtRef = useRef(turnAt);
+  turnAtRef.current = turnAt;
+  const onPrimedRef = useRef(onPrimed);
+  onPrimedRef.current = onPrimed;
+  /** The verso mounts as the octagram is completed; the turn is timed from then. */
+  const mountedAtRef = useRef(performance.now());
   const returnButtonRef = useRef<HTMLButtonElement>(null);
   const fpsRef = useRef<HTMLSpanElement>(null);
   const holdIndicatorRef = useRef<HTMLDivElement>(null);
-  const inspectionCanvasRef = useRef<HTMLCanvasElement>(null);
-  const inspectionZoomRef = useRef<HTMLSpanElement>(null);
   const runtimeRef = useRef<SceneRuntime | null>(null);
   const phaseRef = useRef(phase);
   const explosionRef = useRef(1);
   const targetExplosionRef = useRef(1);
   const inspectedRef = useRef<number | null>(null);
+  /** The sheet the pointer or the list is on; null leaves the stack at rest. */
+  const emphasisRef = useRef<number | null>(null);
   const selectedRef = useRef(LAYERS.length - 1);
   const [selected, setSelected] = useState(LAYERS.length - 1);
   const [inspected, setInspected] = useState<number | null>(null);
-  const [heightInspectionMode, setHeightInspectionMode] = useState<HeightInspectionMode>("raw");
+  /** Set when the pipeline's height stage asks for the cross-section. */
+  const [sectionRequested, setSectionRequested] = useState(false);
+  const [visualLayers, setVisualLayers] = useState<VisualLayerSet | null>(null);
   const copy = COPY[locale];
 
   const selectLayer = useCallback((index: number) => {
+    emphasisRef.current = index;
     if (selectedRef.current === index) return;
     selectedRef.current = index;
     setSelected(index);
   }, []);
 
+  /** The stack goes back to rest; the readout keeps naming the last layer. */
+  const releaseEmphasis = useCallback(() => {
+    emphasisRef.current = null;
+  }, []);
+
   const inspectLayer = useCallback((index: number | null) => {
     inspectedRef.current = index;
     setInspected(index);
+    setSectionRequested(false);
     if (index !== null) selectLayer(index);
   }, [selectLayer]);
 
   useEffect(() => {
     phaseRef.current = phase;
-    if (phase === "recalling" || phase === "closing") {
-      inspectLayer(null);
-      targetExplosionRef.current = 0;
-      runtimeRef.current?.layers.forEach((layer) => {
-        layer.userData.offsetX = 0;
-        layer.userData.offsetY = 0;
-        layer.userData.offsetZ = 0;
-      });
-    } else if (phase === "active") {
-      targetExplosionRef.current = Math.max(1, targetExplosionRef.current);
-    }
+    if (phase === "recalling" || phase === "closing") inspectLayer(null);
   }, [inspectLayer, phase]);
 
   useEffect(() => {
     if (phase === "active") returnButtonRef.current?.focus({ preventScroll: true });
   }, [phase]);
-
-  useEffect(() => {
-    if (inspected !== null) inspectionCanvasRef.current?.focus({ preventScroll: true });
-  }, [inspected]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -361,205 +436,66 @@ export function VersoExplodedView({
   }, [inspectLayer]);
 
   useEffect(() => {
-    const canvas = inspectionCanvasRef.current;
-    if (inspected === null || !canvas || !surfaceCanvas) return;
-    const definition = LAYERS[inspected];
-    const sources = { surface: surfaceCanvas, albedo: albedoCanvas, height: heightCanvas, ink: inkCanvas, absorption: absorptionCanvas, glyph: glyphCanvas };
-    const source = definition.render === "height" && sources.height
-      ? drawHeightInspectionTexture(sources.height, heightInspectionMode, 2048, 1152)
-      : drawLayerTexture(definition, trace, activeChapter, sources, 2048, 1152, true);
-    const heightProbe = definition.render === "height" && sources.height
-      ? createHeightProbeData(sources.height)
-      : null;
-    const context = canvas.getContext("2d", { alpha: true });
-    if (!context) return;
-    let resizeObserver: ResizeObserver | null = null;
-    let frame = 0;
-    let cssWidth = 1;
-    let cssHeight = 1;
-    let zoom = 1;
-    let panX = 0;
-    let panY = 0;
-    const pointers = new Map<number, { x: number; y: number }>();
-    let lastPointer: { x: number; y: number } | null = null;
-    let pinchDistance = 0;
-    let pinchZoom = 1;
-    let probeX = 0;
-    let probeY = 0;
-    let probePlaced = false;
-
-    const scheduleDraw = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(draw);
-    };
-    const draw = () => {
-      frame = 0;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));
-      const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
-      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-        canvas.width = pixelWidth;
-        canvas.height = pixelHeight;
-      }
-      context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      context.clearRect(0, 0, cssWidth, cssHeight);
-      const fit = Math.min(cssWidth * 0.92 / source.width, cssHeight * 0.84 / source.height);
-      const displayScale = fit * zoom;
-      const drawWidth = source.width * displayScale;
-      const drawHeight = source.height * displayScale;
-      const drawX = cssWidth / 2 + panX - drawWidth / 2;
-      const drawY = cssHeight / 2 + panY - drawHeight / 2;
-      context.imageSmoothingEnabled = true;
-      context.imageSmoothingQuality = "high";
-      context.drawImage(source, drawX, drawY, drawWidth, drawHeight);
-      if (heightProbe && sources.height) {
-        drawHeightProbe(context, sources.height, heightProbe, probeX, probeY, {
-          x: drawX,
-          y: drawY,
-          width: drawWidth,
-          height: drawHeight,
-        }, { width: cssWidth, height: cssHeight });
-      }
-      if (inspectionZoomRef.current) inspectionZoomRef.current.textContent = `${Math.round(zoom * 100)}%`;
-    };
-    const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      cssWidth = Math.max(1, rect.width);
-      cssHeight = Math.max(1, rect.height);
-      if (!probePlaced) {
-        probeX = cssWidth * 0.54;
-        probeY = cssHeight * 0.48;
-        probePlaced = true;
-      }
-      scheduleDraw();
-    };
-    const zoomAt = (nextZoom: number, x: number, y: number) => {
-      const clamped = clamp(0.75, nextZoom, 5);
-      const ratio = clamped / zoom;
-      panX = x - cssWidth / 2 - (x - cssWidth / 2 - panX) * ratio;
-      panY = y - cssHeight / 2 - (y - cssHeight / 2 - panY) * ratio;
-      zoom = clamped;
-      scheduleDraw();
-    };
-    const pointerDown = (event: PointerEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      pointers.set(event.pointerId, { x: event.clientX - rect.left, y: event.clientY - rect.top });
-      lastPointer = { x: event.clientX, y: event.clientY };
-      if (pointers.size === 2) {
-        const [first, second] = [...pointers.values()];
-        pinchDistance = Math.hypot(second.x - first.x, second.y - first.y);
-        pinchZoom = zoom;
-      }
-      canvas.setPointerCapture(event.pointerId);
-      canvas.dataset.dragging = "true";
-    };
-    const pointerMove = (event: PointerEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      if (heightProbe) {
-        probeX = event.clientX - rect.left;
-        probeY = event.clientY - rect.top;
-        probePlaced = true;
-        scheduleDraw();
-      }
-      if (!pointers.has(event.pointerId)) return;
-      pointers.set(event.pointerId, { x: event.clientX - rect.left, y: event.clientY - rect.top });
-      if (pointers.size >= 2) {
-        const [first, second] = [...pointers.values()];
-        const distance = Math.hypot(second.x - first.x, second.y - first.y);
-        const centerX = (first.x + second.x) / 2;
-        const centerY = (first.y + second.y) / 2;
-        if (pinchDistance > 0) zoomAt(pinchZoom * distance / pinchDistance, centerX, centerY);
-      } else if (lastPointer) {
-        panX += event.clientX - lastPointer.x;
-        panY += event.clientY - lastPointer.y;
-        scheduleDraw();
-      }
-      lastPointer = { x: event.clientX, y: event.clientY };
-    };
-    const pointerUp = (event: PointerEvent) => {
-      pointers.delete(event.pointerId);
-      lastPointer = null;
-      pinchDistance = 0;
-      canvas.dataset.dragging = "false";
-      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-    };
-    const wheel = (event: WheelEvent) => {
-      event.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      zoomAt(zoom * Math.exp(-event.deltaY * 0.0014), event.clientX - rect.left, event.clientY - rect.top);
-    };
-    const reset = () => {
-      zoom = 1;
-      panX = 0;
-      panY = 0;
-      scheduleDraw();
-    };
-    const keyDown = (event: KeyboardEvent) => {
-      if (event.key === "+" || event.key === "=") zoomAt(zoom * 1.2, cssWidth / 2, cssHeight / 2);
-      else if (event.key === "-") zoomAt(zoom / 1.2, cssWidth / 2, cssHeight / 2);
-      else if (event.key === "0") reset();
-      else if (event.key === "ArrowLeft") panX += 34;
-      else if (event.key === "ArrowRight") panX -= 34;
-      else if (event.key === "ArrowUp") panY += 34;
-      else if (event.key === "ArrowDown") panY -= 34;
-      else return;
-      event.preventDefault();
-      scheduleDraw();
-    };
-
-    resizeObserver = new ResizeObserver(resize);
-    resizeObserver.observe(canvas);
-    canvas.addEventListener("pointerdown", pointerDown);
-    canvas.addEventListener("pointermove", pointerMove);
-    canvas.addEventListener("pointerup", pointerUp);
-    canvas.addEventListener("pointercancel", pointerUp);
-    canvas.addEventListener("wheel", wheel, { passive: false });
-    canvas.addEventListener("dblclick", reset);
-    canvas.addEventListener("keydown", keyDown);
-    resize();
-    return () => {
-      cancelAnimationFrame(frame);
-      resizeObserver?.disconnect();
-      canvas.removeEventListener("pointerdown", pointerDown);
-      canvas.removeEventListener("pointermove", pointerMove);
-      canvas.removeEventListener("pointerup", pointerUp);
-      canvas.removeEventListener("pointercancel", pointerUp);
-      canvas.removeEventListener("wheel", wheel);
-      canvas.removeEventListener("dblclick", reset);
-      canvas.removeEventListener("keydown", keyDown);
-    };
-  }, [absorptionCanvas, activeChapter, albedoCanvas, glyphCanvas, heightCanvas, heightInspectionMode, inkCanvas, inspected, surfaceCanvas, trace]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !surfaceCanvas) return;
+    const stage = stageRef.current;
+    if (!stage || !pipeline) return;
     let cancelled = false;
     let animation = 0;
+    let lightTimer = 0;
+    let adopted: HTMLCanvasElement | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let removeEvents = () => {};
 
-    void import("three").then((three) => {
-      if (cancelled) return;
-      const runtime = createScene(three, canvas, {
-        surface: surfaceCanvas,
-        albedo: albedoCanvas,
-        height: heightCanvas,
-        ink: inkCanvas,
-        absorption: absorptionCanvas,
-        glyph: glyphCanvas,
-      }, trace, activeChapter);
+    void import("three").then((three) => Promise.all([
+      three,
+      takeVersoRenderer(three),
+      pipeline.visualLayers,
+    ])).then(([three, prepared, layers]) => {
+      if (cancelled) {
+        prepared?.renderer.dispose();
+        return;
+      }
+      setVisualLayers(layers);
+      // Without WebGL there is nothing to prepare; the turn need not wait.
+      if (!prepared) {
+        onPrimedRef.current?.();
+        return;
+      }
+      const canvas = prepared.canvas;
+      stage.append(canvas);
+      adopted = canvas;
+      const runtime = createScene(three, prepared.renderer, layers);
       runtimeRef.current = runtime;
 
       let width = 1;
       let height = 1;
+      let pixelRatio = 0;
+      // While the page turns into the verso and back, the whole view rotates
+      // and darkens; full resolution would only cost frames. It returns once
+      // the verso has settled.
+      const desiredPixelRatio = () => (
+        phaseRef.current === "active" ? Math.min(window.devicePixelRatio || 1, 2) : settlingPixelRatio()
+      );
+      const drawingBuffer = new three.Vector2();
+      const applySize = () => {
+        pixelRatio = desiredPixelRatio();
+        // Resizing the drawing buffer reallocates it; the prepared renderer
+        // usually has the right size already.
+        runtime.renderer.getDrawingBufferSize(drawingBuffer);
+        if (
+          drawingBuffer.x !== Math.floor(width * pixelRatio)
+          || drawingBuffer.y !== Math.floor(height * pixelRatio)
+          || runtime.renderer.getPixelRatio() !== pixelRatio
+        ) {
+          runtime.renderer.setDrawingBufferSize(width, height, pixelRatio);
+        }
+        runtime.camera.aspect = width / height;
+        runtime.camera.updateProjectionMatrix();
+      };
       const resize = () => {
         const rect = canvas.getBoundingClientRect();
         width = Math.max(1, rect.width);
         height = Math.max(1, rect.height);
-        runtime.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
-        runtime.renderer.setSize(width, height, false);
-        runtime.camera.aspect = width / height;
-        runtime.camera.updateProjectionMatrix();
+        applySize();
       };
       resizeObserver = new ResizeObserver(resize);
       resizeObserver.observe(canvas);
@@ -601,10 +537,19 @@ export function VersoExplodedView({
         runtime.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
         runtime.raycaster.setFromCamera(runtime.pointer, runtime.camera);
       };
+      // A clear sheet is picked where something is drawn on it or by its
+      // tab; elsewhere the pointer passes through to the sheets behind. The
+      // composite is a veil over the whole stack, so only its tab picks it.
       const hitLayer = (clientX: number, clientY: number) => {
         setPointer(clientX, clientY);
         const hits = runtime.raycaster.intersectObjects(runtime.layers, false);
-        return (hits[0]?.object as LayerMesh | undefined) ?? null;
+        for (const hit of hits) {
+          const mesh = hit.object as LayerMesh;
+          const index = mesh.userData.layerIndex;
+          if (pointsAtTab(runtime.labelBands[index], hit.uv)) return mesh;
+          if (LAYERS[index].id !== "composite" && pointsAtInk(runtime.hitMapFor(index), hit.uv)) return mesh;
+        }
+        return null;
       };
       const beginLayerDrag = (layer: LayerMesh, clientX: number, clientY: number) => {
         runtime.camera.getWorldDirection(dragPlaneNormal);
@@ -634,6 +579,9 @@ export function VersoExplodedView({
         const hit = hitLayer(event.clientX, event.clientY);
         orbiting = !hit;
         draggedLayer = null;
+        // Pressing empty space puts the stack back at rest, as a touch has
+        // no hover to do it.
+        if (!hit) releaseEmphasis();
         if (hit && inspectedRef.current === null) {
           velocityX = 0;
           velocityY = 0;
@@ -702,19 +650,173 @@ export function VersoExplodedView({
       canvas.addEventListener("pointermove", pointerMove);
       canvas.addEventListener("pointerup", pointerUp);
       canvas.addEventListener("pointercancel", pointerUp);
+      // A finger also leaves the canvas as it lifts; only a mouse leaving
+      // means the reader has looked away from the stack.
+      const pointerLeave = (event: PointerEvent) => {
+        if (event.pointerType === "mouse" && activePointer === null) releaseEmphasis();
+      };
       canvas.addEventListener("wheel", wheel, { passive: false });
+      canvas.addEventListener("pointerleave", pointerLeave);
       removeEvents = () => {
         canvas.removeEventListener("pointerdown", pointerDown);
         canvas.removeEventListener("pointermove", pointerMove);
         canvas.removeEventListener("pointerup", pointerUp);
         canvas.removeEventListener("pointercancel", pointerUp);
         canvas.removeEventListener("wheel", wheel);
+        canvas.removeEventListener("pointerleave", pointerLeave);
+      };
+
+      const setGroup = (pose: StackPose) => {
+        runtime.group.position.set(pose.x, pose.y, pose.z);
+        runtime.group.rotation.set(pose.rx, pose.ry, pose.rz);
+        runtime.group.scale.setScalar(pose.scale);
+      };
+      const snapshot = (): StackSnapshot => ({
+        pose: {
+          x: runtime.group.position.x,
+          y: runtime.group.position.y,
+          z: runtime.group.position.z,
+          rx: runtime.group.rotation.x,
+          ry: runtime.group.rotation.y,
+          rz: runtime.group.rotation.z,
+          scale: runtime.group.scale.x,
+        },
+        fog: runtime.fog.density,
+        sheets: runtime.layers.map((layer, index) => ({
+          x: layer.position.x,
+          y: layer.position.y,
+          z: layer.position.z,
+          opacity: layer.material.opacity,
+          tab: runtime.tabs[index].material.opacity,
+          outline: runtime.outlines[index].material.opacity,
+        })),
+      });
+      const restingPosition = (index: number) => {
+        const centered = index - (runtime.layers.length - 1) / 2;
+        return { x: centered * runtime.step.x, y: centered * runtime.step.y, z: centered * runtime.step.z };
+      };
+      /** One sheet filling the view exactly: the page as it was, in the stack's space. */
+      const applyMatchedStack = () => {
+        setGroup(runtime.matchedPose);
+        runtime.fog.density = 0;
+        runtime.layers.forEach((layer, index) => {
+          layer.position.set(0, 0, 0);
+          layer.userData.lift = 0;
+          layer.material.opacity = LAYERS[index].id === "composite" ? 1 : restingOpacity(LAYERS[index]);
+          runtime.tabs[index].material.opacity = 0;
+          runtime.outlines[index].material.opacity = 0;
+        });
+      };
+      const pivot = { euler: new three.Euler(), quaternion: new three.Quaternion(), vector: new three.Vector3(), sight: new three.Vector3() };
+      /**
+       * The stack turned by tilt of the way to its resting angle and drawn
+       * back, with the octagram held exactly where the page had it.
+       */
+      const pivotPose = (tilt: number): StackPose => {
+        const octagram = runtime.octagram;
+        const matched = runtime.matchedPose;
+        const rest = runtime.restPose;
+        const scale = mix(matched.scale, matched.scale * 0.6, tilt);
+        pivot.euler.set(rest.rx * tilt, rest.ry * tilt, rest.rz * tilt);
+        pivot.vector.set(octagram.x * scale, octagram.y * scale, 0).applyEuler(pivot.euler);
+        return {
+          x: matched.x + matched.scale * octagram.x - pivot.vector.x,
+          y: matched.y + matched.scale * octagram.y - pivot.vector.y,
+          z: -pivot.vector.z,
+          rx: pivot.euler.x,
+          ry: pivot.euler.y,
+          rz: pivot.euler.z,
+          scale,
+        };
+      };
+      /** The line from the octagram to the reader, in the stack's own turned axes. */
+      const sightInStack = () => {
+        const octagram = runtime.octagram;
+        pivot.quaternion.setFromEuler(runtime.group.rotation).invert();
+        return pivot.sight.set(octagram.sight.x, octagram.sight.y, octagram.sight.z).applyQuaternion(pivot.quaternion);
+      };
+      /**
+       * The turn about the octagram, in seconds. The page hands over with the
+       * octagram's effect still on it, which fades as the page lifts away. The
+       * page tilts back into the space about the octagram, which stays where
+       * it was drawn, and the sheets under the page fall back along the line
+       * from the octagram to the reader, so the octagram runs straight down
+       * through the stack. The stack settles and the page fades to its veil.
+       * Going back, the page simply comes back together.
+       */
+      const poseAroundOctagram = (phaseNow: "entering" | "recalling" | "closing", seconds: number) => {
+        const count = runtime.layers.length;
+        const top = count - 1;
+        runtime.afterglow.value = phaseNow === "entering" ? 1 - ease(within(seconds, 0, 0.7)) : 0;
+        if (phaseNow === "entering") {
+          const t = seconds;
+          const tilt = ease(within(t, 0.05, 3));
+          const settle = ease(within(t, 2, 2));
+          setGroup(mixPose(pivotPose(tilt), runtime.restPose, settle));
+          runtime.fog.density = FOG_DENSITY * tilt;
+          const sight = sightInStack();
+          const marks = ease(within(t, 2.8, 1));
+          const veil = ease(within(t, 2.1, 1.4));
+          runtime.layers.forEach((layer, index) => {
+            const along = (index - top) * runtime.step.z * ease(within(t, 0.2 + ((top - index) / (count - 1)) * 0.8, 1.8));
+            const rest = restingPosition(index);
+            layer.position.set(mix(sight.x * along, rest.x, settle), mix(sight.y * along, rest.y, settle), mix(sight.z * along, rest.z, settle));
+            layer.userData.lift = 0;
+            const definition = LAYERS[index];
+            layer.material.opacity = definition.id === "composite"
+              ? mix(1, COMPOSITE_REST, veil)
+              : restingOpacity(definition);
+            runtime.tabs[index].material.opacity = layer.material.opacity * marks;
+            runtime.outlines[index].material.opacity = OUTLINE_REST * marks;
+          });
+          return;
+        }
+        if (phaseNow === "closing") return;
+        const from = recallFrom ?? snapshot();
+        const t = seconds;
+        const back = ease(within(t, 0, 1.3));
+        const untilt = ease(within(t, 0.8, 1.5));
+        setGroup(mixPose(from.pose, pivotPose(1 - untilt), back));
+        runtime.fog.density = mix(from.fog, 0, untilt);
+        const sight = sightInStack();
+        const marks = ease(within(t, 0, 0.6));
+        const together = ease(within(t, 0.4, 0.9));
+        runtime.layers.forEach((layer, index) => {
+          const was = from.sheets[index];
+          const along = (index - top) * runtime.step.z * (1 - together);
+          layer.position.set(mix(was.x, sight.x * along, back), mix(was.y, sight.y * along, back), mix(was.z, sight.z * along, back));
+          layer.userData.lift = 0;
+          const definition = LAYERS[index];
+          // The dark coat of the fibres would show while the sheets face the
+          // reader before the page is back over them; it leaves first.
+          layer.material.opacity = definition.id === "composite"
+            ? mix(mix(was.opacity, 0, ease(within(t, 0, 0.5))), 1, ease(within(t, 1.15, 0.65)))
+            : definition.id === "fibres"
+              ? mix(was.opacity, 0, ease(within(t, 0, 0.6)))
+              : mix(was.opacity, restingOpacity(definition), back);
+          runtime.tabs[index].material.opacity = mix(was.tab, 0, marks);
+          runtime.outlines[index].material.opacity = mix(was.outline, 0, marks);
+        });
+      };
+      /** Once the verso has settled, the stack is exactly at rest for the reader to move. */
+      const settleStack = () => {
+        setGroup(runtime.restPose);
+        runtime.fog.density = FOG_DENSITY;
       };
 
       let previous = performance.now();
       let frameCount = 0;
       let fpsStarted = previous;
       let primed = false;
+      // Counted from the octagram's completion, when the verso mounted, not
+      // from when its scene was ready a few frames later.
+      const mountedAt = mountedAtRef.current;
+      let lastPhase: VersoPhase | null = null;
+      let phaseStartedAt = performance.now();
+      let recallFrom: StackSnapshot | null = null;
+      let uploaded = 0;
+      let primingFrame = 0;
+      let compiling: "no" | "pending" | "done" = "no";
       let inspectionPaused = false;
       const render = (now: number) => {
         if (document.hidden) {
@@ -722,18 +824,59 @@ export function VersoExplodedView({
           animation = requestAnimationFrame(render);
           return;
         }
-        if (phaseRef.current === "priming" && primed) {
+        const phaseNow = phaseRef.current;
+        if (phaseNow === "priming") {
+          // While the burst plays, the sheets go to the GPU one every other
+          // frame, so no frame of the burst carries more than one; then the
+          // shaders compile and one frame is drawn. The turn that follows has
+          // nothing left to upload.
+          primingFrame += 1;
+          if (uploaded < runtime.uploads.length) {
+            if (uploaded >= runtime.textures.length) {
+              // The tabs are small; they all go in one frame.
+              while (uploaded < runtime.uploads.length) {
+                runtime.renderer.initTexture(runtime.uploads[uploaded]);
+                uploaded += 1;
+              }
+            } else if (primingFrame % 2 === 0) {
+              runtime.renderer.initTexture(runtime.uploads[uploaded]);
+              uploaded += 1;
+            }
+          } else if (compiling === "no") {
+            // Compiled in the background where the browser can, so the first
+            // frame does not wait for the GPU driver.
+            compiling = "pending";
+            const done = () => { compiling = "done"; };
+            void runtime.renderer.compileAsync(runtime.scene, runtime.camera).then(done, done);
+          }
+          // The page keeps moving until just before the turn (the mechanism
+          // opens, the octagram takes effect); the composite is taken then.
+          const settled = now - mountedAt >= turnAtRef.current - 30;
+          if (uploaded === runtime.uploads.length && compiling === "done" && settled && !primed) {
+            primed = true;
+            // The page has kept moving since the layers were taken; the
+            // turn's first frame must be the page as it now looks. Taken here,
+            // it reaches the GPU in a frame drawn while the verso is still
+            // hidden, with the stack as the page: the frame the verso fades
+            // in on.
+            layers.retakeComposite();
+            runtime.refreshSheet("composite");
+            runtime.refreshLit();
+            applyMatchedStack();
+            runtime.renderer.render(runtime.scene, runtime.camera);
+            onPrimedRef.current?.();
+          }
           previous = now;
           animation = requestAnimationFrame(render);
           return;
         }
-        if (phaseRef.current === "priming") primed = true;
         if (inspectedRef.current !== null && inspectionPaused) {
           previous = now;
           animation = requestAnimationFrame(render);
           return;
         }
         inspectionPaused = inspectedRef.current !== null;
+        if (desiredPixelRatio() !== pixelRatio) applySize();
         const delta = Math.min(0.05, (now - previous) / 1000);
         previous = now;
         frameCount += 1;
@@ -743,11 +886,12 @@ export function VersoExplodedView({
           fpsStarted = now;
         }
 
-        if (hoverDirty && activePointer === null && inspectedRef.current === null && phaseRef.current === "active") {
+        if (hoverDirty && activePointer === null && inspectedRef.current === null && phaseNow === "active") {
           hoverDirty = false;
           const hover = hitLayer(hoverX, hoverY);
           canvas.style.cursor = hover ? "grab" : "move";
           if (hover) selectLayer(hover.userData.layerIndex);
+          else releaseEmphasis();
         }
         if (holding) {
           const progress = (now - holding.startedAt) / INSPECTION_HOLD_MS;
@@ -764,66 +908,69 @@ export function VersoExplodedView({
           }
         }
 
-        const phaseNow = phaseRef.current;
-        const target = phaseNow === "recalling" || phaseNow === "closing"
-          ? 0
-          : targetExplosionRef.current;
-        explosionRef.current = damp(explosionRef.current, target, phaseNow === "recalling" ? 7.2 : 4.4, delta);
+        if (phaseNow !== lastPhase) {
+          const previousPhase = lastPhase;
+          lastPhase = phaseNow;
+          phaseStartedAt = now;
+          if (phaseNow === "recalling") recallFrom = snapshot();
+          if (phaseNow === "active" && previousPhase === "entering") {
+            settleStack();
+            // The octagram the reader completed is one of the sheets: it
+            // comes forward as the stack settles, and is named.
+            selectLayer(runtime.octagram.index);
+          }
+        }
+        if (phaseNow !== "active") {
+          poseAroundOctagram(phaseNow, (now - phaseStartedAt) / 1000);
+          runtime.stars.rotation.z += delta * 0.015;
+          runtime.renderer.render(runtime.scene, runtime.camera);
+          animation = requestAnimationFrame(render);
+          return;
+        }
+        if (!lightTimer) {
+          // The circle invitation's place is read back from the GPU; once the
+          // verso has settled that costs a frame no one is watching.
+          lightTimer = window.setTimeout(() => {
+            if (layers.finishLight()) runtime.refreshSheet("light");
+          }, 240);
+        }
+        explosionRef.current = damp(explosionRef.current, targetExplosionRef.current, 4.4, delta);
         velocityX *= Math.pow(0.025, delta);
         velocityY *= Math.pow(0.025, delta);
-        if (!orbiting && phaseNow === "active" && inspectedRef.current === null) {
+        if (!orbiting && inspectedRef.current === null) {
           runtime.group.rotation.x += velocityX;
           runtime.group.rotation.y += velocityY;
         }
-        if (phaseNow === "recalling" || phaseNow === "closing") {
-          runtime.group.rotation.x = damp(runtime.group.rotation.x, -0.055, 5.6, delta);
-          runtime.group.rotation.y = damp(runtime.group.rotation.y, 0, 5.6, delta);
-        }
         const spread = explosionRef.current;
         const inspectedNow = inspectedRef.current;
-        const inspectedZ = 1.25;
-        const viewHeight = 2 * Math.tan(runtime.camera.fov * Math.PI / 360) * (runtime.camera.position.z - inspectedZ);
-        const viewWidth = viewHeight * runtime.camera.aspect;
-        const compactInspection = width < 760;
-        const fittedScale = compactInspection
-          ? Math.min(viewWidth * 0.88 / 7.4, viewHeight * 0.38 / (7.4 / (16 / 9)))
-          : Math.min(viewWidth * 0.57 / 7.4, viewHeight * 0.76 / (7.4 / (16 / 9)));
         if (inspectedNow !== null) {
           velocityX = 0;
           velocityY = 0;
-          runtime.group.rotation.x = damp(runtime.group.rotation.x, 0, 7.5, delta);
-          runtime.group.rotation.y = damp(runtime.group.rotation.y, 0, 7.5, delta);
-          runtime.group.rotation.z = damp(runtime.group.rotation.z, 0, 7.5, delta);
         }
+        const emphasis = inspectedNow !== null ? null : emphasisRef.current;
+        const step = runtime.step;
         runtime.layers.forEach((layer, index) => {
+          const definition = LAYERS[index];
           const centered = index - (runtime.layers.length - 1) / 2;
-          const targetZ = inspectedNow === index
-            ? inspectedZ
-            : inspectedNow === null
-              ? centered * 0.56 * spread + layer.userData.offsetZ
-              : -4.5 - index * 0.08;
-          const recalled = phaseNow === "recalling" || phaseNow === "closing";
-          const targetX = recalled ? 0 : inspectedNow === index ? (compactInspection ? 0 : -viewWidth * 0.205) : layer.userData.homeX + layer.userData.offsetX;
-          const targetY = recalled ? 0 : inspectedNow === index ? (compactInspection ? viewHeight * 0.245 : 0) : layer.userData.homeY + layer.userData.offsetY;
-          const targetScale = inspectedNow === index ? fittedScale : inspectedNow === null ? 1 : 0.68;
-          layer.position.x = damp(layer.position.x, targetX, recalled ? 8.4 : 10.5, delta);
-          layer.position.y = damp(layer.position.y, targetY, recalled ? 8.4 : 10.5, delta);
-          layer.position.z = damp(layer.position.z, targetZ, recalled ? 8.8 : 6.2, delta);
-          layer.rotation.z = damp(layer.rotation.z, recalled || inspectedNow === index ? 0 : centered * 0.006, 6, delta);
-          layer.scale.x = damp(layer.scale.x, targetScale, 7.5, delta);
-          layer.scale.y = damp(layer.scale.y, targetScale, 7.5, delta);
-          layer.renderOrder = inspectedNow === index ? 100 : LAYERS.length - index;
-          const material = layer.material;
-          const normalOpacity = index === 0 ? 0.3 : 0.76;
-          const inspectedOpacity = inspectedNow === null ? normalOpacity : 0;
-          material.opacity = inspectedNow !== null
-            ? 0
-            : damp(material.opacity, recalled ? (index === 0 ? 0.88 : 0.38) : inspectedOpacity, 5, delta);
-          const intendedBlending = inspectedNow === index || index === 0 ? three.NormalBlending : three.AdditiveBlending;
-          if (material.blending !== intendedBlending) {
-            material.blending = intendedBlending;
-            material.needsUpdate = true;
-          }
+          const chosen = emphasis === index;
+          layer.userData.lift = damp(layer.userData.lift, chosen ? 1 : 0, 8, delta);
+          const lift = layer.userData.lift;
+          const targetX = centered * step.x * spread + layer.userData.offsetX;
+          const targetY = centered * step.y * spread + layer.userData.offsetY + lift * SHEET_LIFT;
+          const targetZ = centered * step.z * spread + layer.userData.offsetZ + lift * 0.18;
+          layer.position.x = damp(layer.position.x, targetX, 10.5, delta);
+          layer.position.y = damp(layer.position.y, targetY, 10.5, delta);
+          layer.position.z = damp(layer.position.z, targetZ, 6.2, delta);
+          // At rest every sheet shows in full. A chosen sheet stands out:
+          // those in front of it clear almost away, those behind it dim.
+          const targetOpacity = emphasis === null
+            ? restingOpacity(definition)
+            : chosen ? 1 : index > emphasis ? 0.08 : 0.22;
+          layer.material.opacity = inspectedNow !== null ? 0 : damp(layer.material.opacity, targetOpacity, 7, delta);
+          runtime.tabs[index].material.opacity = layer.material.opacity;
+          const outline = runtime.outlines[index].material;
+          const outlineOpacity = emphasis === null ? OUTLINE_REST : chosen ? 0.95 : 0.08;
+          outline.opacity = inspectedNow !== null ? 0 : damp(outline.opacity, outlineOpacity, 7, delta);
         });
 
         runtime.stars.rotation.z += delta * 0.015;
@@ -838,48 +985,51 @@ export function VersoExplodedView({
     return () => {
       cancelled = true;
       cancelAnimationFrame(animation);
+      window.clearTimeout(lightTimer);
       resizeObserver?.disconnect();
       removeEvents();
       runtimeRef.current?.dispose();
       runtimeRef.current = null;
+      adopted?.remove();
     };
-  }, [absorptionCanvas, activeChapter, albedoCanvas, glyphCanvas, heightCanvas, inkCanvas, inspectLayer, selectLayer, surfaceCanvas, trace]);
+  }, [inspectLayer, pipeline, releaseEmphasis, selectLayer]);
 
   const activeLayer = LAYERS[selected] ?? LAYERS[0];
   const inspectedLayer = inspected === null ? null : LAYERS[inspected];
   const recalling = phase === "recalling" || phase === "closing";
+  const detail = inspectedLayer && pipeline ? inspectedLayer.detail : null;
 
   return (
-    <section className="verso-exploded" aria-label={copy.title} data-phase={phase} data-inspecting={inspectedLayer ? "true" : "false"}>
-      <canvas ref={canvasRef} className="verso-exploded-canvas" aria-hidden="true" />
-      {inspectedLayer && (
-        <div className="verso-focus-viewport">
-          <canvas
-            ref={inspectionCanvasRef}
-            tabIndex={0}
-            aria-label={`${inspectedLayer.title}. ${copy.inspectHelp}`}
-          />
-          <span>{inspectedLayer.render === "height" ? `uHeight / ${heightInspectionMode.toUpperCase()}` : copy.focus}</span>
-          {inspectedLayer.render === "height" && (
-            <div className="verso-height-modes" role="group" aria-label="Height buffer view">
-              {(["raw", "enhanced", "shaded"] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={heightInspectionMode === mode}
-                  onClick={() => setHeightInspectionMode(mode)}
-                >
-                  {mode.toUpperCase()}
-                </button>
-              ))}
-            </div>
-          )}
-          <small>
-            {inspectedLayer.render === "height" ? copy.heightProbe : copy.inspectHelp}
-            {inspectedLayer.render === "height" && heightInspectionMode !== "raw" ? " · VIEW ONLY / NOT STORED" : ""}
-            {" · "}<b ref={inspectionZoomRef}>100%</b>
-          </small>
-          <i /><i /><i /><i />
+    <section
+      className="verso-exploded"
+      aria-label={copy.title}
+      data-phase={phase}
+      data-inspecting={inspectedLayer ? "true" : "false"}
+      data-detail={detail ? "live" : undefined}
+    >
+      <style>{VERSO_STYLES}</style>
+      <div ref={stageRef} className="verso-exploded-stage" aria-hidden="true" />
+      {detail && pipeline && inspectedLayer && (
+        <div className="verso-detail">
+          {detail.kind === "section" || sectionRequested
+            ? <ParchmentSection locale={locale} pipeline={pipeline} />
+            : detail.kind === "pipeline"
+              ? <VersoPipelineView locale={locale} pipeline={pipeline} initial={detail.node} onSection={() => setSectionRequested(true)} />
+              : (
+                <LayerInspector
+                  locale={locale}
+                  name={inspectedLayer.name}
+                  technical={detail.technical}
+                  note={inspectedLayer.note}
+                  images={(() => {
+                    const image = visualLayers ? layerImage(visualLayers, inspectedLayer.id) : null;
+                    return image
+                      ? [{ label: inspectedLayer.name, source: image, display: inspectedLayer.opaque ? undefined : "light" as const }]
+                      : [];
+                  })()}
+                  code={detail.code}
+                />
+              )}
         </div>
       )}
       <div ref={holdIndicatorRef} className="verso-hold-indicator" data-active="false" aria-hidden="true">
@@ -889,37 +1039,50 @@ export function VersoExplodedView({
         <span>{copy.eyebrow}</span>
         <strong>{copy.title}</strong>
       </header>
+      <nav
+        className="verso-layer-index"
+        aria-label={copy.index}
+        onMouseLeave={releaseEmphasis}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) releaseEmphasis();
+        }}
+      >
+        {LAYERS.map((layer, index) => (
+          <button
+            key={layer.id}
+            type="button"
+            aria-pressed={index === selected}
+            disabled={phase !== "active" || inspectedLayer !== null}
+            onMouseEnter={() => selectLayer(index)}
+            onFocus={() => selectLayer(index)}
+            onClick={() => inspectLayer(index)}
+          >
+            <b>{String(index + 1).padStart(2, "0")}</b>
+            <span>{layer.title}</span>
+            <i>{layer.name[locale]}</i>
+          </button>
+        ))}
+      </nav>
       <aside className="verso-layer-readout" aria-live="polite">
-        <span>{copy.layer} / {String(selected + 1).padStart(2, "0")}</span>
+        <span>{copy.layer} / {String(selected + 1).padStart(2, "0")} OF {LAYERS.length}</span>
         <strong>{activeLayer.title}</strong>
-        <em>{activeLayer.subtitle}</em>
-        <small className="verso-layer-kind">{LAYER_KIND_LABELS[activeLayer.kind]}</small>
-        <small className="verso-layer-evidence">{activeLayer.evidence}</small>
-        {activeLayer.lines.map((line) => <small key={line}>{line}</small>)}
+        <em>{activeLayer.name[locale]}</em>
+        <small>{activeLayer.note[locale]}</small>
+        <button
+          type="button"
+          className="verso-layer-open"
+          onClick={() => inspectLayer(selected)}
+          disabled={phase !== "active" || inspectedLayer !== null}
+        >
+          {copy.open}
+        </button>
       </aside>
       <div className="verso-telemetry" aria-hidden="true">
         <span>WEBGL / LIVE</span>
         <span>{copy.chapter} {String(activeChapter + 1).padStart(2, "0")} / {CHAPTERS[activeChapter]}</span>
-        <span>DPR {typeof window === "undefined" ? "—" : Math.min(window.devicePixelRatio || 1, 1.35).toFixed(2)}</span>
+        <span>DPR {typeof window === "undefined" ? "—" : Math.min(window.devicePixelRatio || 1, 2).toFixed(2)}</span>
         <span ref={fpsRef}>— FPS</span>
       </div>
-      {inspectedLayer && (
-        <aside className="verso-inspector" aria-live="polite">
-          <div className="verso-inspector-index">{LAYER_KIND_LABELS[inspectedLayer.kind]} / {String((inspected ?? 0) + 1).padStart(2, "0")}</div>
-          <div className="verso-inspector-evidence">{inspectedLayer.evidence}</div>
-          <h2>{inspectedLayer.title}</h2>
-          <p className="verso-inspector-subtitle">{inspectedLayer.subtitle}</p>
-          <p className="verso-inspector-summary">{inspectedLayer.detail[locale]}</p>
-          <dl>
-            {inspectedLayer.detail.metrics.map(([label, value]) => (
-              <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
-            ))}
-          </dl>
-          <h3>{copy.pipeline}</h3>
-          <ol>{inspectedLayer.detail.pipeline.map((step) => <li key={step}>{step}</li>)}</ol>
-          <pre aria-label="Implementation excerpt"><code>{inspectedLayer.detail.code.join("\n")}</code></pre>
-        </aside>
-      )}
       <p className="verso-instruction">{copy.instruction}</p>
       <button
         ref={returnButtonRef}
@@ -935,71 +1098,220 @@ export function VersoExplodedView({
   );
 }
 
+function restingOpacity(definition: LayerDefinition) {
+  return definition.id === "composite" ? COMPOSITE_REST : 1;
+}
+
+/** Where every sheet was when the reader asked to go back. */
+type StackSnapshot = {
+  pose: StackPose;
+  fog: number;
+  sheets: { x: number; y: number; z: number; opacity: number; tab: number; outline: number }[];
+};
+
+/** Slow to start and slow to settle, as the page's other motion is. */
+function ease(value: number) {
+  const t = clamp(0, value, 1);
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+/** How far through the span from start, of the given length, progress is. */
+function within(progress: number, start: number, length: number) {
+  return clamp(0, (progress - start) / length, 1);
+}
+
+function mix(from: number, to: number, amount: number) {
+  return from + (to - from) * amount;
+}
+
+function mixPose(from: StackPose, to: StackPose, amount: number): StackPose {
+  return {
+    x: mix(from.x, to.x, amount),
+    y: mix(from.y, to.y, amount),
+    z: mix(from.z, to.z, amount),
+    rx: mix(from.rx, to.rx, amount),
+    ry: mix(from.ry, to.ry, amount),
+    rz: mix(from.rz, to.rz, amount),
+    scale: mix(from.scale, to.scale, amount),
+  };
+}
+
+/**
+ * The page with the octagram's effect on it (the lit composite), mixed over
+ * the composite while the turn starts and faded as the page lifts away.
+ */
+const AFTERGLOW_UNIFORMS = /* glsl */ `
+uniform sampler2D uLit;
+uniform float uAfterglow;
+`;
+
+const AFTERGLOW_MIX = /* glsl */ `
+if (uAfterglow > 0.0) {
+  diffuseColor.rgb = mix(diffuseColor.rgb, texture2D(uLit, vMapUv).rgb, uAfterglow);
+}
+`;
+
 function createScene(
   three: Runtime,
-  canvas: HTMLCanvasElement,
-  sources: LayerSources,
-  trace: readonly VersoTracePoint[],
-  activeChapter: number,
+  renderer: WebGLRenderer,
+  visual: VisualLayerSet,
 ): SceneRuntime {
-  const renderer = new three.WebGLRenderer({
-    canvas,
-    alpha: true,
-    antialias: window.devicePixelRatio <= 1.5,
-    powerPreference: "high-performance",
-  });
-  renderer.setClearColor(0x02070b, 1);
-  renderer.outputColorSpace = three.SRGBColorSpace;
   const scene = new three.Scene();
-  scene.fog = new three.FogExp2(0x02070b, 0.048);
-  const camera = new three.PerspectiveCamera(42, 1, 0.1, 80);
-  camera.position.set(0, 0.1, 10.6);
+  const fog = new three.FogExp2(0x02070b, FOG_DENSITY);
+  scene.fog = fog;
+  // A long lens, so the sheets at the back stay nearly as large as those in
+  // front, as in a drawing of an exploded stack.
+  const camera = new three.PerspectiveCamera(32, 1, 0.1, 90);
+  camera.position.set(0, 0.1, 16.5);
   const group = new three.Group();
-  group.rotation.set(-0.12, -0.5, 0.018);
+  const aspect = visual.width / Math.max(1, visual.height);
+  const portrait = aspect < 0.9;
+  // Fanned like cards: each sheet up the stack sits nearer and lower, by more
+  // than the height of its tab, so every tab stays in sight above the next.
+  const step = portrait ? { x: 0.04, y: -0.3, z: 0.46 } : { x: 0.1, y: -0.3, z: 0.6 };
+  // Clear of the list of layers on the left and the readout on the right.
+  const restPose: StackPose = portrait
+    ? { x: 0, y: 0.1, z: 0, rx: -0.3, ry: 0.3, rz: 0, scale: 1 }
+    : { x: -0.7, y: 0.22, z: 0, rx: -0.12, ry: 0.46, rz: 0, scale: 1 };
+  group.position.set(restPose.x, restPose.y, restPose.z);
+  group.rotation.set(restPose.rx, restPose.ry, restPose.rz);
   scene.add(group);
 
+  const planeHeight = Math.min(PLANE_WIDTH / aspect, portrait ? 3.3 : 4.2);
+  const planeWidth = planeHeight * aspect;
+  // Facing the camera on its axis, at this scale one sheet covers the view
+  // exactly as the page covers the screen.
+  const viewHeight = 2 * Math.tan((camera.fov * Math.PI) / 360) * camera.position.z;
+  const matchedPose: StackPose = { x: 0, y: camera.position.y, z: 0, rx: 0, ry: 0, rz: 0, scale: viewHeight / planeHeight };
+  const geometry = new three.PlaneGeometry(planeWidth, planeHeight, 1, 1);
+  const outlineGeometry = new three.BufferGeometry().setFromPoints([
+    new three.Vector3(-planeWidth / 2, -planeHeight / 2, 0),
+    new three.Vector3(planeWidth / 2, -planeHeight / 2, 0),
+    new three.Vector3(planeWidth / 2, planeHeight / 2, 0),
+    new three.Vector3(-planeWidth / 2, planeHeight / 2, 0),
+  ]);
+  const anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   const textures: CanvasTexture[] = [];
+  const uploads: Texture[] = [];
   const layers: LayerMesh[] = [];
-  const aspect = 16 / 9;
-  LAYERS.forEach((definition, index) => {
-    const layerCanvas = drawLayerTexture(definition, trace, activeChapter, sources);
-    const texture = new three.CanvasTexture(layerCanvas);
+  const outlines: LineLoop<BufferGeometry, LineBasicMaterial>[] = [];
+  const tabs: TabMesh[] = [];
+  const sheetInks: (HTMLCanvasElement | null)[] = [];
+  const hitMaps: (HitMap | null | undefined)[] = [];
+  const hitMapFor = (index: number) => {
+    if (hitMaps[index] === undefined) hitMaps[index] = hitMapOf(sheetInks[index] ?? null);
+    return hitMaps[index] ?? null;
+  };
+  const labelBands: LabelBand[] = [];
+  const tabTextures: CanvasTexture[] = [];
+  // The page with the octagram's effect on it, faded out as the page turns.
+  const compositeDefinition = LAYERS.find((layer) => layer.id === "composite")!;
+  const litTexture = new three.CanvasTexture(drawLayerTexture(compositeDefinition, visual.litComposite, aspect).canvas);
+  litTexture.colorSpace = three.SRGBColorSpace;
+  litTexture.minFilter = three.LinearFilter;
+  litTexture.generateMipmaps = false;
+  const afterglow = { value: 0 };
+  const refreshLit = () => {
+    litTexture.image = drawLayerTexture(compositeDefinition, visual.litComposite, aspect).canvas;
+    litTexture.needsUpdate = true;
+  };
+  const sheetTexture = (source: HTMLCanvasElement) => {
+    const texture = new three.CanvasTexture(source);
     texture.colorSpace = three.SRGBColorSpace;
-    texture.minFilter = three.LinearFilter;
+    // Mipmaps keep the small type steady while the stack turns.
+    texture.minFilter = three.LinearMipmapLinearFilter;
     texture.magFilter = three.LinearFilter;
-    texture.generateMipmaps = false;
-    texture.needsUpdate = true;
+    texture.anisotropy = anisotropy;
+    return texture;
+  };
+  LAYERS.forEach((definition, index) => {
+    const image = layerImage(visual, definition.id);
+    const sheet = drawLayerTexture(definition, image, aspect);
+    const texture = sheetTexture(sheet.canvas);
     textures.push(texture);
+    sheetInks.push(sheet.ink);
     const material = new three.MeshBasicMaterial({
       map: texture,
-      color: 0xffffff,
       transparent: true,
-      opacity: index === 0 ? 0.3 : 0.76,
+      opacity: restingOpacity(definition),
       depthWrite: false,
       side: three.DoubleSide,
-      blending: index === 0 ? three.NormalBlending : three.AdditiveBlending,
     });
-    const geometry = new three.PlaneGeometry(7.4, 7.4 / aspect, index === 1 ? 28 : 1, index === 1 ? 18 : 1);
+    // The composite starts the turn as the lit page; zero afterglow changes
+    // nothing.
+    if (definition.id === "composite") {
+      material.onBeforeCompile = (shader) => {
+        shader.uniforms.uLit = { value: litTexture };
+        shader.uniforms.uAfterglow = afterglow;
+        shader.fragmentShader = shader.fragmentShader
+          .replace("#include <common>", `#include <common>
+${AFTERGLOW_UNIFORMS}`)
+          .replace("#include <map_fragment>", `#include <map_fragment>
+${AFTERGLOW_MIX}`);
+      };
+      material.customProgramCacheKey = () => "verso-afterglow";
+    }
     const mesh = new three.Mesh(geometry, material) as LayerMesh;
-    mesh.position.z = (index - (LAYERS.length - 1) / 2) * 0.56;
-    mesh.renderOrder = LAYERS.length - index;
-    mesh.userData = {
-      layerIndex: index,
-      homeX: (index - (LAYERS.length - 1) / 2) * 0.09,
-      homeY: Math.sin(index * 1.7) * 0.075,
-      offsetX: 0,
-      offsetY: 0,
-      offsetZ: 0,
-    };
+    const centered = index - (LAYERS.length - 1) / 2;
+    mesh.position.set(centered * step.x, centered * step.y, centered * step.z);
+    mesh.userData = { layerIndex: index, offsetX: 0, offsetY: 0, offsetZ: 0, lift: 0 };
+    // three.js sorts the sheets by depth, back to front, as the stack turns.
+    // The outline and the tab sit exactly where their sheet does, so each is
+    // drawn just after its own sheet and before the next.
+    const outline = new three.LineLoop(outlineGeometry, new three.LineBasicMaterial({
+      color: definition.color,
+      transparent: true,
+      opacity: OUTLINE_REST,
+      depthWrite: false,
+    }));
+    mesh.add(outline);
+    outlines.push(outline);
+    const tab = drawTabTexture(definition, index, sheet.canvas.width, sheet.canvas.height);
+    const tabTexture = sheetTexture(tab.canvas);
+    tabTexture.repeat.set(tab.repeat.x, tab.repeat.y);
+    tabTexture.offset.set(tab.offset.x, tab.offset.y);
+    labelBands.push(tab.band);
+    const tabMesh = new three.Mesh(geometry, new three.MeshBasicMaterial({
+      map: tabTexture,
+      transparent: true,
+      opacity: restingOpacity(definition),
+      depthWrite: false,
+      side: three.DoubleSide,
+    }));
+    mesh.add(tabMesh);
+    tabs.push(tabMesh);
+    uploads.push(texture);
+    tabTextures.push(tabTexture);
     layers.push(mesh);
     group.add(mesh);
   });
+  // The sheets go to the GPU first, one every other frame; the tabs and the
+  // lit page after.
+  uploads.push(...tabTextures, litTexture);
+
+  // The octagram on a sheet, and the line from it to the camera when the
+  // stack faces the reader: sheets moved along it keep the octagram still.
+  // Without one, the page turns about its middle.
+  const centre = visual.octagram ?? { x: 0.5, y: 0.5 };
+  const octagramX = (centre.x - 0.5) * planeWidth;
+  const octagramY = (0.5 - centre.y) * planeHeight;
+  const sight = camera.position.clone().sub(new three.Vector3(
+    matchedPose.x + matchedPose.scale * octagramX,
+    matchedPose.y + matchedPose.scale * octagramY,
+    0,
+  )).normalize();
+  const octagram: SceneRuntime["octagram"] = {
+    x: octagramX,
+    y: octagramY,
+    index: LAYERS.findIndex((layer) => layer.id === "sigil"),
+    sight: { x: sight.x, y: sight.y, z: sight.z },
+  };
 
   const starPositions = new Float32Array(260 * 3);
   for (let index = 0; index < 260; index += 1) {
     const seed = hash(index * 17.31 + 4.2);
-    starPositions[index * 3] = (hash(index * 7.13) - 0.5) * 24;
-    starPositions[index * 3 + 1] = (hash(index * 11.91) - 0.5) * 14;
+    starPositions[index * 3] = (hash(index * 7.13) - 0.5) * 30;
+    starPositions[index * 3 + 1] = (hash(index * 11.91) - 0.5) * 18;
     starPositions[index * 3 + 2] = -4 - seed * 18;
   }
   const starGeometry = new three.BufferGeometry();
@@ -1015,490 +1327,199 @@ function createScene(
   const stars = new three.Points(starGeometry, starMaterial);
   scene.add(stars);
 
-  const grid = new three.GridHelper(24, 32, 0x15485a, 0x0b2632);
+  const grid = new three.GridHelper(30, 40, 0x15485a, 0x0b2632);
   grid.rotation.x = Math.PI / 2;
   grid.position.z = -7;
   (grid.material as import("three").Material).transparent = true;
   (grid.material as import("three").Material).opacity = 0.28;
   scene.add(grid);
 
+  const refreshSheet = (id: LayerId) => {
+    const index = LAYERS.findIndex((layer) => layer.id === id);
+    if (index < 0) return;
+    const sheet = drawLayerTexture(LAYERS[index], layerImage(visual, id), aspect);
+    textures[index].image = sheet.canvas;
+    textures[index].needsUpdate = true;
+    sheetInks[index] = sheet.ink;
+    hitMaps[index] = undefined;
+  };
+
   const raycaster = new three.Raycaster();
   const pointer = new three.Vector2();
   const dispose = () => {
-    layers.forEach((layer) => {
-      layer.geometry.dispose();
-      layer.material.dispose();
-    });
-    textures.forEach((texture) => texture.dispose());
+    geometry.dispose();
+    outlineGeometry.dispose();
+    layers.forEach((layer) => layer.material.dispose());
+    outlines.forEach((outline) => outline.material.dispose());
+    tabs.forEach((tab) => tab.material.dispose());
+    uploads.forEach((texture) => texture.dispose());
     starGeometry.dispose();
     starMaterial.dispose();
     (grid.geometry as import("three").BufferGeometry).dispose();
     (grid.material as import("three").Material).dispose();
     renderer.dispose();
   };
-  return { renderer, scene, camera, group, layers, textures, stars, starMaterial, raycaster, pointer, dispose };
-}
-
-function drawLayerTexture(
-  definition: LayerDefinition,
-  trace: readonly VersoTracePoint[],
-  activeChapter: number,
-  sources: LayerSources,
-  width = 1024,
-  height = 576,
-  inspection = false,
-) {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) return canvas;
-  context.scale(width / 1280, height / 720);
-  const color = definition.color;
-  context.clearRect(0, 0, 1280, 720);
-  if (definition.render === "surface") context.drawImage(sources.surface, 0, 0, 1280, 720);
-  else if (definition.render === "vellum" && sources.albedo) drawSourceBuffer(context, sources.albedo, color, 0.92);
-  else if (definition.render === "height" && sources.height) drawHeightBuffer(context, sources.height);
-  else if (definition.render === "ink") drawInkBuffers(context, sources.ink, sources.absorption);
-  else if (definition.render === "glyph" && sources.glyph) drawSourceBuffer(context, sources.glyph, color, 0.94);
-  context.strokeStyle = color;
-  context.fillStyle = color;
-  context.lineWidth = 1.2;
-  context.globalAlpha = 0.72;
-  drawCorners(context, 42, 40, 1196, 640);
-  context.font = "500 18px ui-monospace, SFMono-Regular, Menlo, monospace";
-  context.letterSpacing = "3px";
-  context.fillText(`${String(LAYERS.indexOf(definition) + 1).padStart(2, "0")} / ${definition.title}`, 62, 76);
-  context.globalAlpha = 0.4;
-  context.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
-  definition.lines.forEach((line, index) => context.fillText(line, 62, 108 + index * 22));
-  context.globalAlpha = 0.68;
-
-  context.globalAlpha = 0.52;
-  context.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-  context.fillText(definition.evidence, 990, 76);
-  if (definition.render === "vellum" && inspection) drawMeshTopology(context);
-  if (definition.render === "ink" && !sources.ink) drawInkField(context);
-  if (definition.render === "glyph" && !sources.glyph) drawGlyphField(context);
-  if (definition.render === "state") drawStateField(context, activeChapter);
-  if (definition.render === "trace") drawTraceField(context, trace);
-  if (definition.render === "source") drawSourceField(context);
-  return canvas;
-}
-
-function drawCorners(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number) {
-  const length = 32;
-  [[x, y, 1, 1], [x + width, y, -1, 1], [x, y + height, 1, -1], [x + width, y + height, -1, -1]].forEach(([cx, cy, sx, sy]) => {
-    context.beginPath();
-    context.moveTo(cx + sx * length, cy);
-    context.lineTo(cx, cy);
-    context.lineTo(cx, cy + sy * length);
-    context.stroke();
-  });
-}
-
-function drawSourceBuffer(
-  context: CanvasRenderingContext2D,
-  source: HTMLCanvasElement,
-  tint: string,
-  alpha: number,
-) {
-  context.save();
-  context.globalAlpha = alpha;
-  context.drawImage(source, 0, 0, 1280, 720);
-  context.globalCompositeOperation = "source-atop";
-  context.globalAlpha = 0.12;
-  context.fillStyle = tint;
-  context.fillRect(0, 0, 1280, 720);
-  context.restore();
-}
-
-function drawHeightBuffer(context: CanvasRenderingContext2D, source: HTMLCanvasElement) {
-  context.save();
-  context.globalAlpha = 1;
-  context.drawImage(source, 0, 0, 1280, 720);
-  context.restore();
-}
-
-type HeightProbeData = {
-  width: number;
-  height: number;
-  pixels: Uint8ClampedArray;
-};
-
-type CanvasRect = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-
-function drawHeightInspectionTexture(
-  source: HTMLCanvasElement,
-  mode: HeightInspectionMode,
-  width: number,
-  height: number,
-) {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) return canvas;
-  if (mode === "raw") {
-    context.drawImage(source, 0, 0, width, height);
-    return canvas;
-  }
-  if (mode === "enhanced") {
-    context.filter = "grayscale(1) contrast(1.8)";
-    context.drawImage(source, 0, 0, width, height);
-    context.filter = "none";
-    return canvas;
-  }
-
-  const sample = document.createElement("canvas");
-  sample.width = Math.min(1024, width);
-  sample.height = Math.max(1, Math.round(sample.width * height / width));
-  const sampleContext = sample.getContext("2d", { willReadFrequently: true });
-  if (!sampleContext) return canvas;
-  sampleContext.drawImage(source, 0, 0, sample.width, sample.height);
-  const input = sampleContext.getImageData(0, 0, sample.width, sample.height);
-  const output = sampleContext.createImageData(sample.width, sample.height);
-  const heightAt = (x: number, y: number) => {
-    const safeX = Math.max(0, Math.min(sample.width - 1, x));
-    const safeY = Math.max(0, Math.min(sample.height - 1, y));
-    return input.data[(safeY * sample.width + safeX) * 4] / 255;
+  return {
+    renderer,
+    scene,
+    fog,
+    camera,
+    group,
+    layers,
+    outlines,
+    tabs,
+    textures,
+    uploads,
+    restPose,
+    matchedPose,
+    octagram,
+    afterglow,
+    refreshLit,
+    hitMapFor,
+    labelBands,
+    step,
+    refreshSheet,
+    stars,
+    starMaterial,
+    raycaster,
+    pointer,
+    dispose,
   };
-  const lightLength = Math.hypot(-0.46, 0.58, 0.82);
-  const lightX = -0.46 / lightLength;
-  const lightY = 0.58 / lightLength;
-  const lightZ = 0.82 / lightLength;
-  for (let y = 0; y < sample.height; y += 1) {
-    for (let x = 0; x < sample.width; x += 1) {
-      const index = (y * sample.width + x) * 4;
-      const alpha = input.data[index + 3];
-      if (alpha === 0) continue;
-      const gradientX = (heightAt(x - 1, y) - heightAt(x + 1, y)) * 3.15;
-      const gradientY = (heightAt(x, y + 1) - heightAt(x, y - 1)) * 3.15;
-      const normalLength = Math.hypot(gradientX, gradientY, 1);
-      const diffuse = gradientX / normalLength * lightX
-        + gradientY / normalLength * lightY
-        + 1 / normalLength * lightZ;
-      const tone = Math.round(clamp(0, 0.22 + diffuse * 0.76, 1) * 255);
-      output.data[index] = tone;
-      output.data[index + 1] = tone;
-      output.data[index + 2] = tone;
-      output.data[index + 3] = alpha;
+}
+
+/**
+ * Faint layers are drawn over themselves on their sheet, so they still read
+ * at the size of the stack. Opening the layer shows its true pixels.
+ */
+const SHEET_INK_PASSES: Partial<Record<LayerId, number>> = { ornaments: 3, light: 2 };
+
+/**
+ * One sheet: the layer's own pixels. Ink on a clear sheet would vanish
+ * against the dark space, so a soft pale glow follows whatever is drawn; the
+ * rest of the sheet stays clear.
+ */
+function drawLayerTexture(definition: LayerDefinition, image: HTMLCanvasElement | null, aspect: number) {
+  const longSide = 1280;
+  const width = aspect >= 1 ? longSide : Math.round(longSide * aspect);
+  const height = aspect >= 1 ? Math.round(longSide / aspect) : longSide;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  let ink = image;
+  const context = canvas.getContext("2d");
+  if (!context) return { canvas, ink };
+  const passes = SHEET_INK_PASSES[definition.id] ?? 1;
+  if (image && passes > 1) {
+    const boosted = document.createElement("canvas");
+    boosted.width = width;
+    boosted.height = height;
+    const boostedContext = boosted.getContext("2d");
+    if (boostedContext) {
+      for (let pass = 0; pass < passes; pass += 1) boostedContext.drawImage(image, 0, 0, width, height);
+      ink = boosted;
     }
   }
-  sampleContext.putImageData(output, 0, 0);
-  context.imageSmoothingEnabled = true;
-  context.imageSmoothingQuality = "high";
-  context.drawImage(sample, 0, 0, width, height);
-  return canvas;
+  const glows = ink && !definition.opaque && definition.id !== "fibres" && definition.id !== "composite";
+  if (ink && glows) {
+    // Drawn small and stretched back, the copy comes out soft for nothing.
+    const small = document.createElement("canvas");
+    small.width = Math.max(1, Math.round(width / 6));
+    small.height = Math.max(1, Math.round(height / 6));
+    const smallContext = small.getContext("2d");
+    if (smallContext) {
+      smallContext.imageSmoothingQuality = "high";
+      smallContext.drawImage(ink, 0, 0, small.width, small.height);
+      smallContext.globalCompositeOperation = "source-in";
+      smallContext.fillStyle = "rgb(241, 232, 214)";
+      smallContext.fillRect(0, 0, small.width, small.height);
+      context.save();
+      context.globalAlpha = 0.46;
+      context.imageSmoothingQuality = "high";
+      context.drawImage(small, 0, 0, width, height);
+      context.restore();
+    }
+  }
+  if (ink) {
+    context.drawImage(ink, 0, 0, width, height);
+  } else {
+    context.fillStyle = "rgba(190, 236, 248, .5)";
+    context.font = "22px ui-monospace, SFMono-Regular, Menlo, monospace";
+    context.fillText("NOT DRAWN IN THIS BROWSER", 48, height / 2);
+  }
+  return { canvas, ink };
 }
 
-function createHeightProbeData(source: HTMLCanvasElement): HeightProbeData | null {
+/** Clear margin around a tab, so its mipmaps never smear past its edge. */
+const TAB_PADDING = 16;
+
+/**
+ * A sheet's tab: its number and name on a dark plate, at the sheet's top left
+ * corner and the same pixel scale as the sheet. Returned with where it lies
+ * on the sheet, for the tab mesh's texture and for pointing.
+ */
+function drawTabTexture(definition: LayerDefinition, index: number, sheetWidth: number, sheetHeight: number) {
+  const label = `${String(index + 1).padStart(2, "0")} / ${definition.title}`;
+  const font = "600 26px ui-monospace, SFMono-Regular, Menlo, monospace";
   const canvas = document.createElement("canvas");
-  canvas.width = 384;
-  canvas.height = 216;
+  let context = canvas.getContext("2d");
+  let labelWidth = 240;
+  if (context) {
+    context.font = font;
+    context.letterSpacing = "3px";
+    labelWidth = Math.ceil(context.measureText(label).width) + 48;
+  }
+  const labelHeight = 50;
+  canvas.width = labelWidth + TAB_PADDING * 2;
+  canvas.height = labelHeight + TAB_PADDING * 2;
+  context = canvas.getContext("2d");
+  if (context) {
+    context.fillStyle = "rgba(2, 8, 12, .8)";
+    context.fillRect(TAB_PADDING, TAB_PADDING, labelWidth, labelHeight);
+    context.font = font;
+    context.letterSpacing = "3px";
+    context.fillStyle = definition.color;
+    context.fillText(label, TAB_PADDING + 24, TAB_PADDING + 34);
+  }
+  // The padded canvas starts a margin above and left of the sheet's corner.
+  const repeat = { x: sheetWidth / canvas.width, y: sheetHeight / canvas.height };
+  const originU = -TAB_PADDING / sheetWidth;
+  const originV = 1 - (labelHeight + TAB_PADDING) / sheetHeight;
+  return {
+    canvas,
+    band: { u: labelWidth / sheetWidth, v: labelHeight / sheetHeight },
+    repeat,
+    offset: { x: -originU * repeat.x, y: -originV * repeat.y },
+  };
+}
+
+function hitMapOf(image: HTMLCanvasElement | null): HitMap | null {
+  if (!image) return null;
+  const width = 192;
+  const height = Math.max(1, Math.round(width * image.height / Math.max(1, image.width)));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context) return null;
-  context.drawImage(source, 0, 0, canvas.width, canvas.height);
-  return {
-    width: canvas.width,
-    height: canvas.height,
-    pixels: context.getImageData(0, 0, canvas.width, canvas.height).data,
-  };
+  // Shrinking with the high quality filter averages a thin line into its
+  // cell rather than skipping it.
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, 0, 0, width, height);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  const alpha = new Uint8ClampedArray(width * height);
+  for (let index = 0; index < alpha.length; index += 1) alpha[index] = pixels[index * 4 + 3];
+  return { width, height, alpha };
 }
 
-function drawHeightProbe(
-  context: CanvasRenderingContext2D,
-  rawSource: HTMLCanvasElement,
-  data: HeightProbeData,
-  pointerX: number,
-  pointerY: number,
-  sourceRect: CanvasRect,
-  viewport: { width: number; height: number },
-) {
-  const u = (pointerX - sourceRect.x) / sourceRect.width;
-  const v = (pointerY - sourceRect.y) / sourceRect.height;
-  if (u < 0 || u > 1 || v < 0 || v > 1) return;
-  const sampleX = Math.round(u * (data.width - 1));
-  const sampleY = Math.round(v * (data.height - 1));
-  const channelAt = (x: number, y: number, channel: number) => {
-    const safeX = Math.max(0, Math.min(data.width - 1, x));
-    const safeY = Math.max(0, Math.min(data.height - 1, y));
-    return data.pixels[(safeY * data.width + safeX) * 4 + channel] / 255;
-  };
-  const height = channelAt(sampleX, sampleY, 0);
-  const alpha = channelAt(sampleX, sampleY, 3);
-  const gradientX = height <= 0 || alpha <= 0.01
-    ? 0
-    : (channelAt(sampleX - 1, sampleY, 0) - channelAt(sampleX + 1, sampleY, 0)) * 3.15;
-  const gradientY = height <= 0 || alpha <= 0.01
-    ? 0
-    : (channelAt(sampleX, sampleY + 1, 0) - channelAt(sampleX, sampleY - 1, 0)) * 3.15;
-  const normalLength = Math.hypot(gradientX, gradientY, 1);
-  const normalX = gradientX / normalLength;
-  const normalY = gradientY / normalLength;
-  const normalZ = 1 / normalLength;
-  const radius = clamp(54, Math.min(viewport.width, viewport.height) * 0.12, 88);
-
-  context.save();
-  context.beginPath();
-  context.arc(pointerX, pointerY, radius, 0, Math.PI * 2);
-  context.clip();
-  context.fillStyle = "rgba(1, 8, 12, .82)";
-  context.fillRect(pointerX - radius, pointerY - radius, radius * 2, radius * 2);
-  const sourceWidth = rawSource.width * (radius * 2 / sourceRect.width) / 2.15;
-  const sourceHeight = rawSource.height * (radius * 2 / sourceRect.height) / 2.15;
-  context.filter = "grayscale(1) contrast(2.15)";
-  context.drawImage(
-    rawSource,
-    u * rawSource.width - sourceWidth / 2,
-    v * rawSource.height - sourceHeight / 2,
-    sourceWidth,
-    sourceHeight,
-    pointerX - radius,
-    pointerY - radius,
-    radius * 2,
-    radius * 2,
-  );
-  context.filter = "none";
-  context.strokeStyle = "rgba(118, 232, 255, .12)";
-  context.lineWidth = 0.75;
-  for (let offset = -radius; offset <= radius; offset += 18) {
-    context.beginPath();
-    context.moveTo(pointerX - radius, pointerY + offset);
-    context.lineTo(pointerX + radius, pointerY + offset);
-    context.stroke();
-    context.beginPath();
-    context.moveTo(pointerX + offset, pointerY - radius);
-    context.lineTo(pointerX + offset, pointerY + radius);
-    context.stroke();
-  }
-  context.restore();
-
-  context.save();
-  context.strokeStyle = alpha > 0.01 ? "rgba(126, 236, 255, .9)" : "rgba(185, 91, 69, .72)";
-  context.lineWidth = 1.25;
-  context.shadowColor = "rgba(86, 224, 251, .62)";
-  context.shadowBlur = 10;
-  context.beginPath();
-  context.arc(pointerX, pointerY, radius, 0, Math.PI * 2);
-  context.stroke();
-  context.shadowBlur = 0;
-  context.globalAlpha = 0.62;
-  context.beginPath();
-  context.moveTo(pointerX - 11, pointerY);
-  context.lineTo(pointerX + 11, pointerY);
-  context.moveTo(pointerX, pointerY - 11);
-  context.lineTo(pointerX, pointerY + 11);
-  context.stroke();
-  context.globalAlpha = alpha > 0.01 ? 0.94 : 0.35;
-  context.lineWidth = 2;
-  context.beginPath();
-  context.moveTo(pointerX, pointerY);
-  context.lineTo(pointerX + normalX * radius * 0.58, pointerY - normalY * radius * 0.58);
-  context.stroke();
-
-  const panelWidth = 178;
-  const panelHeight = 91;
-  const panelX = pointerX + radius + panelWidth + 18 < viewport.width
-    ? pointerX + radius + 12
-    : Math.max(12, pointerX - radius - panelWidth - 12);
-  const panelY = clamp(12, pointerY - panelHeight / 2, viewport.height - panelHeight - 12);
-  context.fillStyle = "rgba(1, 9, 14, .88)";
-  context.fillRect(panelX, panelY, panelWidth, panelHeight);
-  context.strokeStyle = "rgba(112, 228, 251, .26)";
-  context.lineWidth = 1;
-  context.strokeRect(panelX + 0.5, panelY + 0.5, panelWidth - 1, panelHeight - 1);
-  context.shadowBlur = 0;
-  context.fillStyle = "rgba(125, 229, 249, .64)";
-  context.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
-  context.fillText(alpha > 0.01 ? "DERIVED PAPER NORMAL / NOT STORED" : "OUTSIDE PAPER MASK", panelX + 10, panelY + 15);
-  context.fillStyle = "rgba(216, 248, 255, .82)";
-  context.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-  context.fillText(`UV     ${u.toFixed(3)} / ${v.toFixed(3)}`, panelX + 10, panelY + 34);
-  context.fillText(`R / A  ${height.toFixed(3)} / ${alpha.toFixed(3)}`, panelX + 10, panelY + 49);
-  context.fillText(`dH     ${gradientX.toFixed(3)} / ${gradientY.toFixed(3)}`, panelX + 10, panelY + 64);
-  context.fillText(`N      ${normalX.toFixed(2)} / ${normalY.toFixed(2)} / ${normalZ.toFixed(2)}`, panelX + 10, panelY + 79);
-  context.restore();
+function pointsAtTab(band: LabelBand, uv: Vector2 | undefined) {
+  return Boolean(uv && uv.x <= band.u && uv.y >= 1 - band.v);
 }
 
-function drawInkBuffers(
-  context: CanvasRenderingContext2D,
-  ink: HTMLCanvasElement | null,
-  absorption: HTMLCanvasElement | null,
-) {
-  context.save();
-  context.fillStyle = "rgba(1, 7, 10, .78)";
-  context.fillRect(72, 154, 552, 476);
-  context.fillRect(656, 154, 552, 476);
-  if (ink) {
-    context.globalAlpha = 0.94;
-    context.drawImage(ink, 72, 154, 552, 476);
-  }
-  if (absorption) {
-    context.globalAlpha = 1;
-    context.filter = "grayscale(1) contrast(2.1) brightness(2.5)";
-    context.drawImage(absorption, 656, 154, 552, 476);
-  }
-  context.filter = "none";
-  context.strokeStyle = "rgba(118, 232, 255, .32)";
-  context.strokeRect(72, 154, 552, 476);
-  context.strokeRect(656, 154, 552, 476);
-  context.fillStyle = "rgba(216, 248, 255, .72)";
-  context.font = "12px ui-monospace, monospace";
-  context.fillText("PIGMENT BUFFER / RGBA", 84, 178);
-  context.fillText("ABSORPTION MASK / ALPHA", 668, 178);
-  context.restore();
-}
-
-function drawMeshTopology(context: CanvasRenderingContext2D) {
-  context.save();
-  context.strokeStyle = "rgba(118,232,255,.16)";
-  context.lineWidth = 0.65;
-  const left = 78;
-  const top = 154;
-  const width = 1130;
-  const height = 476;
-  for (let column = 0; column <= 112; column += 4) {
-    const x = left + width * column / 112;
-    context.beginPath();
-    context.moveTo(x, top);
-    context.lineTo(x, top + height);
-    context.stroke();
-  }
-  for (let row = 0; row <= 84; row += 4) {
-    const y = top + height * row / 84;
-    context.beginPath();
-    context.moveTo(left, y);
-    context.lineTo(left + width, y);
-    context.stroke();
-  }
-  context.fillStyle = "rgba(216,248,255,.68)";
-  context.font = "11px ui-monospace, monospace";
-  context.fillText("TOPOLOGY PREVIEW / EVERY FOURTH GRID LINE", 82, 650);
-  context.restore();
-}
-
-function drawInkField(context: CanvasRenderingContext2D) {
-  context.globalAlpha = 0.48;
-  context.lineWidth = 5;
-  context.beginPath();
-  context.moveTo(110, 510);
-  context.bezierCurveTo(330, 130, 690, 640, 1160, 260);
-  context.stroke();
-  for (let index = 0; index < 170; index += 1) {
-    const t = index / 169;
-    const x = 110 + t * 1050;
-    const y = 510 - Math.sin(t * Math.PI) * 260 + Math.sin(t * 10) * 72;
-    context.globalAlpha = hash(index * 9.2) * 0.42;
-    context.beginPath();
-    context.arc(x + (hash(index) - 0.5) * 26, y + (hash(index * 2) - 0.5) * 22, 0.6 + hash(index * 4) * 2.1, 0, Math.PI * 2);
-    context.fill();
-  }
-}
-
-function drawGlyphField(context: CanvasRenderingContext2D) {
-  const glyphs = ["A", "g", "R", "界", "S", "f", "&", "雲", "M", "π", "I", "文"];
-  glyphs.forEach((glyph, index) => {
-    const column = index % 6;
-    const row = Math.floor(index / 6);
-    const x = 130 + column * 190;
-    const y = 280 + row * 230;
-    context.globalAlpha = 0.22 + index * 0.025;
-    context.strokeRect(x - 38, y - 82, 115, 130);
-    context.font = `${72 + (index % 3) * 8}px Georgia, serif`;
-    context.fillText(glyph, x, y + 12);
-    context.font = "12px ui-monospace, monospace";
-    context.fillText(`SDF ${String(index).padStart(3, "0")}`, x - 34, y + 70);
-  });
-}
-
-function drawStateField(context: CanvasRenderingContext2D, activeChapter: number) {
-  const left = 110;
-  const right = 1160;
-  const y = 390;
-  context.globalAlpha = 0.28;
-  context.beginPath();
-  context.moveTo(left, y);
-  context.lineTo(right, y);
-  context.stroke();
-  CHAPTERS.forEach((chapter, index) => {
-    const x = left + (right - left) * index / (CHAPTERS.length - 1);
-    context.globalAlpha = index === activeChapter ? 0.95 : 0.3;
-    context.beginPath();
-    context.arc(x, y, index === activeChapter ? 15 : 7, 0, Math.PI * 2);
-    context.stroke();
-    context.font = "12px ui-monospace, monospace";
-    context.fillText(`0${index + 1} ${chapter}`, x - 58, y + (index % 2 ? 52 : -34));
-  });
-  context.globalAlpha = 0.62;
-  context.fillText("smoothstep(0.14, 0.98, local)", 485, 560);
-}
-
-function drawTraceField(context: CanvasRenderingContext2D, trace: readonly VersoTracePoint[]) {
-  const points = trace.length > 2
-    ? trace
-    : Array.from({ length: 9 }, (_, index) => {
-        const angle = -Math.PI / 2 + index * Math.PI * 0.75;
-        return { x: 0.5 + Math.cos(angle) * 0.23, y: 0.52 + Math.sin(angle) * 0.32 };
-      });
-  context.globalAlpha = 0.78;
-  context.lineWidth = 2;
-  context.beginPath();
-  points.forEach((point, index) => {
-    const x = 170 + point.x * 940;
-    const y = 130 + point.y * 500;
-    if (index === 0) context.moveTo(x, y);
-    else context.lineTo(x, y);
-  });
-  context.stroke();
-  points.filter((_, index) => index % Math.max(1, Math.floor(points.length / 42)) === 0).forEach((point, index) => {
-    const x = 170 + point.x * 940;
-    const y = 130 + point.y * 500;
-    context.globalAlpha = 0.28 + hash(index) * 0.6;
-    context.beginPath();
-    context.arc(x, y, 2.2, 0, Math.PI * 2);
-    context.fill();
-  });
-}
-
-function drawSourceField(context: CanvasRenderingContext2D) {
-  const nodes = [
-    ["ASTRO", 170, 210],
-    ["REACT", 430, 210],
-    ["CANVAS", 690, 210],
-    ["THREE.JS", 950, 210],
-    ["TROIKA SDF", 300, 500],
-    ["GLSL", 640, 500],
-    ["WEBGL", 980, 500],
-  ] as const;
-  context.globalAlpha = 0.35;
-  [[0, 1], [1, 2], [2, 3], [1, 4], [4, 5], [2, 5], [5, 6], [3, 6]].forEach(([from, to]) => {
-    context.beginPath();
-    context.moveTo(nodes[from][1], nodes[from][2]);
-    context.lineTo(nodes[to][1], nodes[to][2]);
-    context.stroke();
-  });
-  nodes.forEach(([label, x, y], index) => {
-    context.globalAlpha = 0.78;
-    context.strokeRect(x - 74, y - 24, 148, 48);
-    context.font = "14px ui-monospace, monospace";
-    context.fillText(label, x - label.length * 4.4, y + 5);
-    context.globalAlpha = 0.3;
-    context.fillText(`0x${(index * 7919 + 4096).toString(16).toUpperCase()}`, x - 35, y + 47);
-  });
-  context.globalAlpha = 0.48;
-  context.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
-  [
-    "physicalHeight = physicalReliefAt(physicalPaperUv);",
-    "combinedHeight = heightSample.r - ink * uInkDepth;",
-    "state.palimpsest = { from, to, progress };",
-    "gesturesTraceOctagram(ritualStrokes, sigil, width, height);",
-  ].forEach((line, index) => context.fillText(line, 112, 620 + index * 18));
+function pointsAtInk(map: HitMap | null, uv: Vector2 | undefined) {
+  if (!uv || !map) return false;
+  const x = clamp(0, Math.floor(uv.x * map.width), map.width - 1);
+  const y = clamp(0, Math.floor((1 - uv.y) * map.height), map.height - 1);
+  return map.alpha[y * map.width + x] > 10;
 }
 
 function damp(current: number, target: number, lambda: number, delta: number) {
@@ -1512,3 +1533,424 @@ function clamp(minimum: number, value: number, maximum: number) {
 function hash(value: number) {
   return Math.abs(Math.sin(value * 12.9898) * 43758.5453) % 1;
 }
+
+/** The verso's own styles; the page's side of the turn stays with the surface. */
+const VERSO_STYLES = `
+  .verso-exploded {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 50% 48%, rgba(18, 70, 88, .22), transparent 44%),
+      linear-gradient(145deg, #020608 0%, #030a0f 54%, #010304 100%);
+    color: #c9f6ff;
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    letter-spacing: .08em;
+    isolation: isolate;
+  }
+  .verso-exploded[data-phase="priming"] {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .verso-exploded::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    pointer-events: none;
+    background:
+      linear-gradient(rgba(88, 222, 248, .024) 1px, transparent 1px) 0 0 / 100% 4px,
+      radial-gradient(circle at 50% 50%, transparent 48%, rgba(0, 0, 0, .58) 100%);
+    mix-blend-mode: screen;
+  }
+  .verso-exploded::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    border: 1px solid rgba(98, 224, 250, .13);
+    box-shadow: inset 0 0 140px rgba(0, 3, 5, .82);
+  }
+  /*
+   * The verso draws the turn itself. It fades in over the page on a first
+   * frame identical to it; its frame and its readouts come once the stack
+   * has opened, and leave before it closes. It leaves once the page has come
+   * back together under it.
+   */
+  .verso-exploded[data-phase="entering"] {
+    animation: verso-hand-in .32s ease-out both;
+  }
+  .verso-exploded[data-phase="entering"]::before,
+  .verso-exploded[data-phase="entering"]::after,
+  .verso-exploded[data-phase="entering"] > :is(.verso-hud-header, .verso-layer-index, .verso-layer-readout, .verso-telemetry, .verso-instruction, .verso-return) {
+    animation: verso-hand-in .8s ease 3.2s both;
+  }
+  .verso-exploded:is([data-phase="recalling"], [data-phase="closing"])::before,
+  .verso-exploded:is([data-phase="recalling"], [data-phase="closing"])::after,
+  .verso-exploded:is([data-phase="recalling"], [data-phase="closing"]) > :is(.verso-hud-header, .verso-layer-index, .verso-layer-readout, .verso-telemetry, .verso-instruction, .verso-return) {
+    opacity: 0;
+    transition: opacity .35s ease;
+  }
+  .verso-exploded[data-phase="closing"] {
+    animation: verso-hand-out .45s ease 1.55s both;
+    pointer-events: none;
+  }
+  @keyframes verso-hand-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes verso-hand-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  .verso-exploded-stage {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+  }
+  .verso-exploded-canvas {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+  }
+  .verso-hud-header,
+  .verso-layer-readout,
+  .verso-telemetry,
+  .verso-instruction,
+  .verso-return,
+  .verso-hold-indicator {
+    position: absolute;
+    z-index: 3;
+  }
+  .verso-hold-indicator {
+    --hold-x: 0px;
+    --hold-y: 0px;
+    --hold-progress: 0deg;
+    top: 0;
+    left: 0;
+    display: grid;
+    width: 58px;
+    height: 58px;
+    place-items: center;
+    border-radius: 50%;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate3d(calc(var(--hold-x) - 29px), calc(var(--hold-y) - 29px), 0) scale(.78);
+    transition: opacity 90ms linear, transform 160ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .verso-hold-indicator[data-active="true"] {
+    opacity: 1;
+    transform: translate3d(calc(var(--hold-x) - 29px), calc(var(--hold-y) - 29px), 0) scale(1);
+  }
+  .verso-hold-indicator::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: conic-gradient(from -90deg, rgba(164, 246, 255, .98) var(--hold-progress), rgba(82, 216, 244, .14) 0);
+    filter: drop-shadow(0 0 7px rgba(93, 228, 255, .62));
+    -webkit-mask: radial-gradient(circle, transparent 57%, #000 59%);
+    mask: radial-gradient(circle, transparent 57%, #000 59%);
+  }
+  .verso-hold-indicator::after {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #e7fcff;
+    box-shadow: 0 0 12px 3px rgba(95, 229, 255, .72);
+  }
+  .verso-hold-indicator i {
+    position: absolute;
+    inset: 9px;
+    border: 1px solid rgba(107, 228, 251, .24);
+    border-radius: 50%;
+  }
+  .verso-hold-indicator span {
+    position: absolute;
+    top: 66px;
+    left: 50%;
+    width: max-content;
+    color: rgba(193, 244, 253, .72);
+    font-size: .48rem;
+    letter-spacing: .18em;
+    transform: translateX(-50%);
+    text-shadow: 0 0 8px rgba(75, 214, 244, .5);
+  }
+  .verso-hud-header {
+    top: clamp(24px, 5vh, 52px);
+    left: clamp(24px, 5vw, 70px);
+    display: grid;
+    gap: 7px;
+    pointer-events: none;
+  }
+  .verso-hud-header::before,
+  .verso-layer-readout::before {
+    content: "";
+    width: 42px;
+    height: 1px;
+    margin-bottom: 3px;
+    background: linear-gradient(90deg, #78eaff, transparent);
+    box-shadow: 0 0 12px rgba(95, 226, 255, .7);
+  }
+  .verso-hud-header span,
+  .verso-layer-readout span,
+  .verso-telemetry,
+  .verso-instruction {
+    color: rgba(131, 226, 245, .62);
+    font-size: clamp(.56rem, .82vw, .7rem);
+  }
+  .verso-hud-header strong {
+    color: rgba(221, 250, 255, .92);
+    font-size: clamp(.9rem, 1.6vw, 1.18rem);
+    font-weight: 500;
+    letter-spacing: .18em;
+    text-shadow: 0 0 18px rgba(84, 222, 248, .34);
+  }
+  .verso-layer-readout {
+    top: 50%;
+    right: clamp(22px, 4.5vw, 68px);
+    display: grid;
+    width: min(270px, 25vw);
+    gap: 7px;
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+  /* Every layer by name: the stack hides most of them behind the front plane. */
+  .verso-layer-index {
+    position: absolute;
+    z-index: 5;
+    top: 50%;
+    left: clamp(18px, 3.4vw, 54px);
+    display: grid;
+    gap: 3px;
+    transform: translateY(-46%);
+  }
+  .verso-layer-index button {
+    display: grid;
+    grid-template-columns: 2.2em auto auto;
+    align-items: baseline;
+    gap: 8px;
+    padding: 5px 10px 5px 8px;
+    border: 0;
+    border-left: 1px solid rgba(118, 232, 255, .2);
+    background: transparent;
+    color: rgba(190, 236, 248, .6);
+    font: inherit;
+    font-size: clamp(.5rem, .72vw, .64rem);
+    letter-spacing: .12em;
+    text-align: left;
+    cursor: pointer;
+  }
+  .verso-layer-index button b { color: rgba(118, 232, 255, .55); font-weight: 400; }
+  .verso-layer-index button i {
+    color: rgba(240, 180, 104, .72);
+    font-size: .92em;
+    font-style: normal;
+    letter-spacing: .08em;
+  }
+  .verso-layer-index button[aria-pressed="true"] {
+    border-left-color: #f0b468;
+    background: linear-gradient(90deg, rgba(240, 180, 104, .12), transparent);
+    color: #e6fbff;
+  }
+  .verso-layer-index button:disabled { cursor: default; }
+  .verso-layer-index button:focus-visible { outline: 1px solid rgba(240, 180, 104, .9); outline-offset: 2px; }
+  .verso-exploded[data-inspecting="true"] .verso-layer-index { opacity: 0; pointer-events: none; }
+  /* Holding a layer opens it; this is the same, for keys and plain clicks. */
+  .verso-layer-open {
+    justify-self: start;
+    margin-top: 8px;
+    padding: 6px 12px;
+    border: 1px solid rgba(240, 180, 104, .7);
+    background: rgba(3, 12, 18, .7);
+    color: #f6dcb4;
+    font: inherit;
+    font-size: clamp(.5rem, .7vw, .62rem);
+    letter-spacing: .14em;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+  .verso-layer-open:disabled { opacity: .4; cursor: default; }
+  .verso-layer-open:focus-visible { outline: 1px solid rgba(240, 180, 104, .9); outline-offset: 4px; }
+  .verso-layer-readout strong {
+    color: rgba(218, 248, 255, .94);
+    font-size: clamp(.8rem, 1.3vw, 1rem);
+    font-weight: 500;
+    text-shadow: 0 0 16px rgba(80, 221, 250, .38);
+  }
+  .verso-layer-readout em {
+    margin-bottom: 9px;
+    color: rgba(185, 91, 69, .8);
+    font-size: clamp(.57rem, .8vw, .67rem);
+    font-style: normal;
+  }
+  .verso-layer-readout small {
+    color: rgba(140, 218, 234, .54);
+    font-size: clamp(.52rem, .72vw, .62rem);
+    line-height: 1.35;
+  }
+  .verso-exploded[data-inspecting="true"] .verso-layer-readout,
+  .verso-exploded[data-inspecting="true"] .verso-instruction {
+    opacity: 0;
+    transition: opacity 240ms ease;
+  }
+  .verso-exploded[data-inspecting="true"] .verso-exploded-canvas { cursor: default !important; }
+  .verso-exploded[data-inspecting="true"] .verso-exploded-canvas {
+    opacity: .08;
+    transition: opacity 360ms ease;
+  }
+  .verso-telemetry {
+    left: clamp(24px, 5vw, 70px);
+    bottom: clamp(76px, 10vh, 108px);
+    display: grid;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .verso-telemetry span:first-child { color: rgba(185, 91, 69, .88); }
+  .verso-instruction {
+    right: clamp(24px, 4.5vw, 68px);
+    bottom: clamp(76px, 10vh, 108px);
+    max-width: min(520px, 46vw);
+    margin: 0;
+    line-height: 1.5;
+    text-align: right;
+    pointer-events: none;
+  }
+  .verso-return {
+    right: clamp(24px, 4.5vw, 68px);
+    bottom: clamp(24px, 4vh, 46px);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border: 0;
+    padding: 8px 0 8px 12px;
+    background: transparent;
+    color: rgba(209, 247, 255, .86);
+    font-size: clamp(.65rem, .9vw, .76rem);
+    letter-spacing: .16em;
+    cursor: pointer;
+  }
+  .verso-return i {
+    position: relative;
+    width: 28px;
+    height: 28px;
+    border: 1px solid rgba(96, 224, 250, .5);
+    border-radius: 50%;
+    box-shadow: 0 0 14px rgba(62, 202, 234, .18), inset 0 0 10px rgba(62, 202, 234, .12);
+  }
+  .verso-return i::before {
+    content: "";
+    position: absolute;
+    top: 7px;
+    left: 8px;
+    width: 9px;
+    height: 9px;
+    border-bottom: 1px solid currentColor;
+    border-left: 1px solid currentColor;
+    transform: rotate(45deg);
+  }
+  .verso-return::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    bottom: 2px;
+    left: 12px;
+    height: 1px;
+    background: linear-gradient(90deg, rgba(105, 230, 255, .62), transparent);
+    transform: scaleX(.24);
+    transform-origin: right;
+    transition: transform 220ms ease;
+  }
+  .verso-return:hover::after,
+  .verso-return:focus-visible::after { transform: scaleX(1); }
+  .verso-return:hover i,
+  .verso-return:focus-visible i {
+    color: #e7fbff;
+    border-color: rgba(132, 237, 255, .9);
+    box-shadow: 0 0 24px rgba(62, 202, 234, .42), inset 0 0 14px rgba(62, 202, 234, .18);
+  }
+  .verso-return:focus-visible {
+    outline: 1px solid rgba(112, 231, 255, .72);
+    outline-offset: 7px;
+  }
+  .verso-return:disabled {
+    cursor: wait;
+    opacity: .58;
+  }
+  .verso-return:disabled i { animation: verso-recall-spin 1.2s linear infinite; }
+  @keyframes verso-recall-spin { to { transform: rotate(-360deg); } }
+  .verso-detail {
+    position: absolute;
+    z-index: 6;
+    top: clamp(84px, 11vh, 112px);
+    right: clamp(14px, 3vw, 44px);
+    bottom: clamp(84px, 11vh, 104px);
+    left: clamp(14px, 3vw, 44px);
+    animation: verso-detail-in 520ms cubic-bezier(.2, .7, .2, 1) both;
+  }
+  @keyframes verso-detail-in {
+    from { opacity: 0; transform: translateY(14px) scale(.985); }
+    to { opacity: 1; transform: none; }
+  }
+  .verso-exploded[data-detail="live"] .verso-layer-readout,
+  .verso-exploded[data-detail="live"] .verso-instruction,
+  .verso-exploded[data-detail="live"] .verso-hold-indicator { opacity: 0; pointer-events: none; }
+  @media (max-width: 699px) {
+    .verso-detail { top: 64px; right: 8px; bottom: 76px; left: 8px; }
+    .verso-layer-index {
+      top: 126px;
+      right: 10px;
+      bottom: auto;
+      left: 10px;
+      display: flex;
+      overflow-x: auto;
+      transform: none;
+    }
+    .verso-layer-index button { flex: none; grid-template-columns: auto auto auto; }
+    .verso-hud-header {
+      top: 22px;
+      left: 22px;
+    }
+    .verso-layer-readout {
+      top: auto;
+      right: auto;
+      bottom: 112px;
+      left: 22px;
+      width: min(70vw, 280px);
+      transform: none;
+    }
+    .verso-layer-readout small,
+    .verso-layer-readout em { display: none; }
+    .verso-exploded[data-inspecting="true"] .verso-hud-header,
+    .verso-exploded[data-inspecting="true"] .verso-telemetry { opacity: .18; }
+    .verso-telemetry {
+      top: 88px;
+      bottom: auto;
+      left: 22px;
+    }
+    .verso-telemetry span:nth-child(3),
+    .verso-telemetry span:nth-child(4) { display: none; }
+    .verso-instruction {
+      right: 22px;
+      bottom: 112px;
+      max-width: 48vw;
+      font-size: .5rem;
+    }
+    .verso-return {
+      right: 22px;
+      bottom: 30px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .verso-exploded { animation-duration: 1ms !important; }
+    .verso-detail { animation: none; }
+  }
+`;

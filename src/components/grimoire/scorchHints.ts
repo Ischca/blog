@@ -126,7 +126,9 @@ function resampled(source: CanvasImageSource, width: number, height: number) {
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width));
   canvas.height = Math.max(1, Math.round(height));
-  const context = canvas.getContext("2d");
+  // Kept in CPU memory, as the mark's sharp copy is: reading a GPU canvas
+  // back waits for every frame the GPU still has queued.
+  const context = canvas.getContext("2d", { willReadFrequently: true });
   if (context) {
     context.imageSmoothingEnabled = true;
     context.imageSmoothingQuality = "high";
