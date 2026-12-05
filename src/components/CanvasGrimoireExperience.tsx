@@ -25,11 +25,8 @@ import {
   type ScorchHintFrame,
   type ScorchHintMark,
 } from "./grimoire/scorchHints";
-import {
-  VersoExplodedView,
-  type VersoPhase,
-  type VersoTracePoint,
-} from "./grimoire/VersoExplodedView";
+import { VersoExplodedView, prepareVersoRenderer, VERSO_TIMINGS, type VersoPhase } from "./grimoire/VersoExplodedView";
+import type { VersoPipeline, VisualLayerSet } from "./grimoire/VersoPipelineView";
 
 type ViewId = "home" | "work" | "career" | "products" | "contact";
 /**
@@ -2550,13 +2547,11 @@ function gesturesTraceOctagram(strokes: InkPoint[][], sigil: Octagram, width: nu
 
 type HintLightSampler = {
   size: number;
-  height: HTMLCanvasElement;
-  ink: HTMLCanvasElement;
   output: HTMLCanvasElement;
-  heightContext: CanvasRenderingContext2D;
-  inkContext: CanvasRenderingContext2D;
   outputContext: CanvasRenderingContext2D;
   outputPixels: ImageData;
+  heightPixels: Uint8ClampedArray;
+  inkPixels: Uint8ClampedArray;
 };
 
 const HINT_LIGHT_SAMPLERS = new WeakMap<HTMLCanvasElement, HintLightSampler>();
@@ -2565,26 +2560,78 @@ function hintLightSampler(target: HTMLCanvasElement) {
   const cached = HINT_LIGHT_SAMPLERS.get(target);
   if (cached) return cached;
   const sampleSize = 58;
-  const height = document.createElement("canvas");
-  const ink = document.createElement("canvas");
   const output = document.createElement("canvas");
-  height.width = height.height = ink.width = ink.height = output.width = output.height = sampleSize;
-  const heightContext = height.getContext("2d", { willReadFrequently: true });
-  const inkContext = ink.getContext("2d", { willReadFrequently: true });
+  output.width = output.height = sampleSize;
   const outputContext = output.getContext("2d");
-  if (!heightContext || !inkContext || !outputContext) return null;
+  if (!outputContext) return null;
   const sampler = {
     size: sampleSize,
-    height,
-    ink,
     output,
-    heightContext,
-    inkContext,
     outputContext,
     outputPixels: outputContext.createImageData(sampleSize, sampleSize),
+    heightPixels: new Uint8ClampedArray(sampleSize * sampleSize * 4),
+    inkPixels: new Uint8ClampedArray(sampleSize * sampleSize * 4),
   };
   HINT_LIGHT_SAMPLERS.set(target, sampler);
   return sampler;
+}
+
+/**
+ * CPU copies of the paper height and the ink, for the ritual's light.
+ * Sampling the GPU canvases directly read them back on every frame, which
+ * stalled the GPU for 50–90 ms each time; they are read once per ritual, and
+ * the ink again only when a stroke is added.
+ */
+type HintLightSource = {
+  heights: Uint8ClampedArray;
+  inks: Uint8ClampedArray;
+  columns: number;
+  rows: number;
+  inkStale: boolean;
+};
+const HINT_LIGHT_SOURCES = new WeakMap<InkSurfaceLayer, HintLightSource>();
+
+function readHalf(source: HTMLCanvasElement, columns: number, rows: number) {
+  const canvas = document.createElement("canvas");
+  canvas.width = columns;
+  canvas.height = rows;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) return new Uint8ClampedArray(columns * rows * 4);
+  context.drawImage(source, 0, 0, columns, rows);
+  return context.getImageData(0, 0, columns, rows).data;
+}
+
+/**
+ * The CPU copies the light reads from. Ink marked stale is read back again
+ * first, unless the caller is content with the ink as it was a stroke ago, as
+ * the bursts and the verso's still of the light are: a read back while a
+ * burst plays waits for every frame the GPU has queued.
+ */
+function hintLightSource(material: InkSurfaceLayer, refreshInk = true) {
+  let source = HINT_LIGHT_SOURCES.get(material);
+  if (!source) {
+    // Half the device resolution is still finer than the light's patch.
+    const columns = Math.max(1, Math.round(material.surface.width / 2));
+    const rows = Math.max(1, Math.round(material.surface.height / 2));
+    source = {
+      heights: readHalf(material.surface, columns, rows),
+      inks: readHalf(material.canvas, columns, rows),
+      columns,
+      rows,
+      inkStale: false,
+    };
+    HINT_LIGHT_SOURCES.set(material, source);
+  } else if (source.inkStale && refreshInk) {
+    source.inks = readHalf(material.canvas, source.columns, source.rows);
+    source.inkStale = false;
+  }
+  return source;
+}
+
+/** The ink changed (a stroke was traced); the light reads it again next frame. */
+function markHintLightInkStale(material: InkSurfaceLayer) {
+  const source = HINT_LIGHT_SOURCES.get(material);
+  if (source) source.inkStale = true;
 }
 
 function drawPhysicalHintLight(
@@ -2595,47 +2642,37 @@ function drawPhysicalHintLight(
   radius: number,
   material: InkSurfaceLayer | null,
   intensity = 1,
+  refreshInk = true,
 ) {
   if (!material) return;
   const sampler = hintLightSampler(context.canvas);
   if (!sampler) return;
   const patchRadius = clamp(24, radius * 0.34, 44);
-  const sourceScaleX = material.surface.width / Math.max(1, width);
-  const sourceScaleY = material.surface.height / Math.max(1, height);
+  const source = hintLightSource(material, refreshInk);
+  const sourceScaleX = source.columns / Math.max(1, width);
+  const sourceScaleY = source.rows / Math.max(1, height);
   const sourceX = (head.x - patchRadius) * sourceScaleX;
   const sourceY = (head.y - patchRadius) * sourceScaleY;
-  const sourceWidth = patchRadius * 2 * sourceScaleX;
-  const sourceHeight = patchRadius * 2 * sourceScaleY;
-
-  sampler.heightContext.setTransform(1, 0, 0, 1, 0, 0);
-  sampler.heightContext.clearRect(0, 0, sampler.size, sampler.size);
-  sampler.heightContext.drawImage(
-    material.surface,
-    sourceX,
-    sourceY,
-    sourceWidth,
-    sourceHeight,
-    0,
-    0,
-    sampler.size,
-    sampler.size,
-  );
-  sampler.inkContext.setTransform(1, 0, 0, 1, 0, 0);
-  sampler.inkContext.clearRect(0, 0, sampler.size, sampler.size);
-  sampler.inkContext.drawImage(
-    material.canvas,
-    sourceX,
-    sourceY,
-    sourceWidth,
-    sourceHeight,
-    0,
-    0,
-    sampler.size,
-    sampler.size,
-  );
-
-  const heightPixels = sampler.heightContext.getImageData(0, 0, sampler.size, sampler.size).data;
-  const inkPixels = sampler.inkContext.getImageData(0, 0, sampler.size, sampler.size).data;
+  const sourceStep = patchRadius * 2 / sampler.size;
+  // The patch is sampled straight from the CPU copies, nearest texel.
+  const heightPixels = sampler.heightPixels;
+  const inkPixels = sampler.inkPixels;
+  for (let y = 0; y < sampler.size; y += 1) {
+    const row = Math.floor(sourceY + (y + 0.5) * sourceStep * sourceScaleY);
+    for (let x = 0; x < sampler.size; x += 1) {
+      const column = Math.floor(sourceX + (x + 0.5) * sourceStep * sourceScaleX);
+      const target = (y * sampler.size + x) * 4;
+      if (row < 0 || column < 0 || row >= source.rows || column >= source.columns) {
+        heightPixels[target + 3] = 0;
+        inkPixels[target + 3] = 0;
+        continue;
+      }
+      const from = (row * source.columns + column) * 4;
+      heightPixels[target] = source.heights[from];
+      heightPixels[target + 3] = source.heights[from + 3];
+      inkPixels[target + 3] = source.inks[from + 3];
+    }
+  }
   const output = sampler.outputPixels.data;
   const midpoint = (sampler.size - 1) * 0.5;
   const readHeight = (x: number, y: number, fallback: number) => {
@@ -2720,26 +2757,27 @@ function drawRitualCompletionBurst(
   height: number,
   sigil: Octagram,
   phase: number,
-  kind: "summon" | "unseal",
   material: InkSurfaceLayer | null,
 ) {
   const progress = clamp(0, phase, 1);
-  const strength = kind === "unseal" ? 1.72 : 1;
   const x = sigil.x * width;
   const y = sigil.y * height;
   const sealRadius = sigil.radius * Math.min(width, height);
-  const attack = smoothstep(0, kind === "unseal" ? 0.055 : 0.08, progress);
-  const decay = 1 - smoothstep(kind === "unseal" ? 0.22 : 0.18, 1, progress);
+  const attack = smoothstep(0, 0.08, progress);
+  const decay = 1 - smoothstep(0.18, 1, progress);
   const envelope = attack * decay;
   const expansion = 1 - Math.pow(1 - progress, 3);
+  // The burst lights the ink as it was a stroke ago: reading back the stroke
+  // that completed the figure would stall the burst's first frame.
   drawPhysicalHintLight(
     context,
     width,
     height,
     { x, y },
-    sealRadius * (kind === "unseal" ? 1.04 : 0.72),
+    sealRadius * 0.72,
     material,
-    envelope * strength * 1.42,
+    envelope * 1.42,
+    false,
   );
   if (envelope <= 0.001) return;
 
@@ -2750,21 +2788,21 @@ function drawRitualCompletionBurst(
   context.lineCap = "round";
   context.lineJoin = "round";
 
-  const glowRadius = sealRadius * (0.18 + expansion * (kind === "unseal" ? 1.02 : 0.7));
+  const glowRadius = sealRadius * (0.18 + expansion * 0.7);
   const glow = context.createRadialGradient(x, y, 0, x, y, glowRadius);
-  glow.addColorStop(0, `rgba(255,249,218,${envelope * (kind === "unseal" ? 0.72 : 0.48)})`);
+  glow.addColorStop(0, `rgba(255,249,218,${envelope * 0.48})`);
   glow.addColorStop(0.22, `rgba(235,181,99,${envelope * 0.34})`);
-  glow.addColorStop(0.58, `rgba(139,78,118,${envelope * (kind === "unseal" ? 0.2 : 0.11)})`);
+  glow.addColorStop(0.58, `rgba(139,78,118,${envelope * 0.11})`);
   glow.addColorStop(1, "rgba(92,58,86,0)");
   context.fillStyle = glow;
   context.beginPath();
   context.arc(x, y, glowRadius, 0, Math.PI * 2);
   context.fill();
 
-  context.strokeStyle = `rgba(255,222,151,${envelope * (kind === "unseal" ? 0.62 : 0.38)})`;
-  context.shadowColor = kind === "unseal" ? "rgba(190,105,66,.72)" : "rgba(158,83,60,.48)";
-  context.shadowBlur = kind === "unseal" ? 11 : 7;
-  context.lineWidth = kind === "unseal" ? 1.3 : 0.86;
+  context.strokeStyle = `rgba(255,222,151,${envelope * 0.38})`;
+  context.shadowColor = "rgba(158,83,60,.48)";
+  context.shadowBlur = 7;
+  context.lineWidth = 0.86;
   context.beginPath();
   order.forEach((vertexIndex, index) => {
     const vertex = vertices[vertexIndex];
@@ -2774,35 +2812,36 @@ function drawRitualCompletionBurst(
   context.closePath();
   context.stroke();
 
-  const waveCount = kind === "unseal" ? 2 : 1;
-  for (let wave = 0; wave < waveCount; wave += 1) {
-    const delayed = clamp(0, (progress - wave * 0.12) / (1 - wave * 0.12), 1);
-    const waveEnvelope = Math.sin(delayed * Math.PI) ** 1.35;
-    if (waveEnvelope <= 0.002) continue;
-    const waveRadius = sealRadius * (0.42 + delayed * (kind === "unseal" ? 1.45 : 0.88));
+  const waveEnvelope = Math.sin(progress * Math.PI) ** 1.35;
+  if (waveEnvelope > 0.002) {
+    const waveRadius = sealRadius * (0.42 + progress * 0.88);
     context.save();
     context.translate(x, y);
-    context.rotate(sigil.rotation * 0.22 + wave * 0.67 + delayed * 0.34);
-    context.scale(1, 0.78 + wave * 0.08);
-    context.strokeStyle = `rgba(230,184,116,${waveEnvelope * envelope * (kind === "unseal" ? 0.4 : 0.24)})`;
+    context.rotate(sigil.rotation * 0.22 + progress * 0.34);
+    context.scale(1, 0.78);
+    context.strokeStyle = `rgba(230,184,116,${waveEnvelope * envelope * 0.24})`;
     context.shadowColor = "rgba(130,78,127,.44)";
     context.shadowBlur = 7;
-    context.lineWidth = 0.58 + wave * 0.18;
+    context.lineWidth = 0.58;
     context.beginPath();
-    context.arc(0, 0, waveRadius, -0.46 + wave * 0.39, Math.PI * (1.66 + wave * 0.13));
+    context.arc(0, 0, waveRadius, -0.46, Math.PI * 1.66);
     context.stroke();
     context.restore();
   }
 
-  const particleCount = kind === "unseal" ? 68 : 26;
+  const particleCount = 26;
+  // Every shadowed stroke is its own blur pass on the GPU. The particles are
+  // gathered into a few paths by colour and strength, so the burst costs a
+  // handful of passes a frame instead of one per particle.
+  const particleBuckets = new Map<string, { path: Path2D; violet: boolean; alpha: number; width: number }>();
   for (let index = 0; index < particleCount; index += 1) {
-    const birth = hash(index * 37 + sigil.serial * 101 + (kind === "unseal" ? 503 : 211)) * 0.2;
+    const birth = hash(index * 37 + sigil.serial * 101 + 211) * 0.2;
     const life = clamp(0, (progress - birth) / Math.max(0.001, 1 - birth), 1);
     if (life <= 0 || life >= 1) continue;
     const angle = hash(index * 61 + sigil.serial * 17) * Math.PI * 2 + sigil.rotation * 0.17;
-    const speed = sealRadius * (0.42 + hash(index * 43 + 17) * (kind === "unseal" ? 1.4 : 0.82));
+    const speed = sealRadius * (0.42 + hash(index * 43 + 17) * 0.82);
     const distance = speed * (1 - Math.pow(1 - life, 2));
-    const previousDistance = Math.max(0, distance - (1.6 + hash(index * 29 + 71) * 4.8) * strength);
+    const previousDistance = Math.max(0, distance - (1.6 + hash(index * 29 + 71) * 4.8));
     const curl = Math.sin(life * Math.PI * (1.4 + hash(index + 89))) * (hash(index + 131) - 0.5) * sealRadius * 0.24;
     const tangentX = -Math.sin(angle);
     const tangentY = Math.cos(angle);
@@ -2811,35 +2850,29 @@ function drawRitualCompletionBurst(
     const endY = y + Math.sin(angle) * distance + tangentY * curl + gravity;
     const startX = x + Math.cos(angle) * previousDistance + tangentX * curl * 0.82;
     const startY = y + Math.sin(angle) * previousDistance + tangentY * curl * 0.82 + gravity * 0.84;
-    const particleAlpha = Math.sin(life * Math.PI) ** 1.7 * (kind === "unseal" ? 0.66 : 0.42);
+    const particleAlpha = Math.sin(life * Math.PI) ** 1.7 * 0.42;
     const violet = index % 5 === 1 || index % 7 === 3;
-    context.strokeStyle = violet
-      ? `rgba(190,163,211,${particleAlpha * 0.66})`
-      : `rgba(246,191,99,${particleAlpha})`;
-    context.shadowColor = violet ? "rgba(119,84,148,.48)" : "rgba(184,90,47,.58)";
-    context.shadowBlur = kind === "unseal" ? 5 : 3;
-    context.lineWidth = 0.34 + hash(index * 13 + 5) * (kind === "unseal" ? 0.8 : 0.5);
-    context.beginPath();
-    context.moveTo(startX, startY);
-    context.lineTo(endX, endY);
-    context.stroke();
+    const width = 0.34 + hash(index * 13 + 5) * 0.5;
+    const alphaLevel = Math.max(1, Math.round(particleAlpha * 10));
+    const widthLevel = width < 0.7 ? 0 : 1;
+    const key = `${violet ? 1 : 0}:${alphaLevel}:${widthLevel}`;
+    let bucket = particleBuckets.get(key);
+    if (!bucket) {
+      bucket = { path: new Path2D(), violet, alpha: alphaLevel / 10, width: widthLevel === 0 ? 0.52 : 0.92 };
+      particleBuckets.set(key, bucket);
+    }
+    bucket.path.moveTo(startX, startY);
+    bucket.path.lineTo(endX, endY);
   }
-
-  if (kind === "unseal") {
-    vertices.forEach((vertex, index) => {
-      const vertexPhase = clamp(0, (progress - index * 0.018) / 0.45, 1);
-      const flare = Math.sin(vertexPhase * Math.PI);
-      if (flare <= 0.002) return;
-      const flareRadius = 1.5 + flare * 5.4;
-      const vertexGlow = context.createRadialGradient(vertex.x, vertex.y, 0, vertex.x, vertex.y, flareRadius);
-      vertexGlow.addColorStop(0, `rgba(255,244,194,${flare * 0.72})`);
-      vertexGlow.addColorStop(1, "rgba(178,91,70,0)");
-      context.fillStyle = vertexGlow;
-      context.beginPath();
-      context.arc(vertex.x, vertex.y, flareRadius, 0, Math.PI * 2);
-      context.fill();
-    });
-  }
+  context.shadowBlur = 3;
+  particleBuckets.forEach((bucket) => {
+    context.strokeStyle = bucket.violet
+      ? `rgba(190,163,211,${bucket.alpha * 0.66})`
+      : `rgba(246,191,99,${bucket.alpha})`;
+    context.shadowColor = bucket.violet ? "rgba(119,84,148,.48)" : "rgba(184,90,47,.58)";
+    context.lineWidth = bucket.width;
+    context.stroke(bucket.path);
+  });
   context.restore();
 }
 
@@ -2850,6 +2883,7 @@ function drawTracingHint(
   sigil: Octagram,
   phase: number,
   material: InkSurfaceLayer | null,
+  refreshInk = true,
 ) {
   const vertices = octagramVertices(sigil, width, height);
   const order = crossedOctagramOrder(vertices.length);
@@ -2897,7 +2931,7 @@ function drawTracingHint(
     + Math.sin(spellTime * 4.03 + 0.4) * 0.16
   );
   const luminousHead = { x: head.x + driftX, y: head.y + driftY };
-  drawPhysicalHintLight(context, width, height, luminousHead, radius, material, 0.88 + flux * 0.24);
+  drawPhysicalHintLight(context, width, height, luminousHead, radius, material, 0.88 + flux * 0.24, refreshInk);
 
   // The incision survives only a short distance behind the light. As it ages,
   // its crisp core vanishes first while a broader, weaker rust bloom remains,
@@ -3136,6 +3170,276 @@ function drawTracingHint(
   context.restore();
 }
 
+/** Where the octagram's mechanism ties its threads into the page, in page fractions. */
+const MECHANISM_ANCHORS = [[0.15, 0.21], [0.84, 0.25], [0.82, 0.78], [0.17, 0.81]] as const;
+
+type MechanismThread = {
+  start: { x: number; y: number };
+  control1: { x: number; y: number };
+  control2: { x: number; y: number };
+  end: { x: number; y: number };
+  angle: number;
+  pinRadius: number;
+};
+
+/** The four threads from the octagram's outer ring to the corner pins, at this phase of the mechanism. */
+function mechanismThreads(sigil: Octagram, width: number, height: number, phase: number): MechanismThread[] {
+  const eased = 1 - Math.pow(1 - clamp(0, phase, 1), 4);
+  const x = sigil.x * width;
+  const y = sigil.y * height;
+  const radius = sigil.radius * Math.min(width, height);
+  return MECHANISM_ANCHORS.map(([u, v], index) => {
+    const end = { x: width * u, y: height * v };
+    const angle = sigil.rotation + index * Math.PI * 0.5 + eased * (index % 2 ? -0.22 : 0.22);
+    const start = { x: x + Math.cos(angle) * radius * 1.76, y: y + Math.sin(angle) * radius * 1.46 };
+    return {
+      start,
+      control1: { x: start.x + (end.x - start.x) * 0.33, y: start.y + (index % 2 ? -1 : 1) * 36 * eased },
+      control2: { x: end.x - (end.x - start.x) * 0.22, y: end.y + (index % 2 ? 1 : -1) * 26 * eased },
+      end,
+      angle,
+      pinRadius: 7 + eased * 5,
+    };
+  });
+}
+
+function threadPoint(thread: MechanismThread, at: number) {
+  const s = clamp(0, at, 1);
+  const r = 1 - s;
+  const a = r * r * r;
+  const b = 3 * r * r * s;
+  const c = 3 * r * s * s;
+  const d = s * s * s;
+  return {
+    x: a * thread.start.x + b * thread.control1.x + c * thread.control2.x + d * thread.end.x,
+    y: a * thread.start.y + b * thread.control1.y + c * thread.control2.y + d * thread.end.y,
+  };
+}
+
+/** A smouldering line's colour at a heat from 0 to 1: dull red, orange, a pale core. */
+function emberStyle(heat: number, alpha: number) {
+  const warm = smoothstep(0.08, 0.55, heat);
+  const core = smoothstep(0.75, 1, heat);
+  const r = 130 + (250 - 130) * warm + (255 - 250) * core;
+  const g = 28 + (146 - 28) * warm + (222 - 146) * core;
+  const b = 0 + 48 * warm + (166 - 48) * core;
+  return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${clamp(0, alpha, 1).toFixed(3)})`;
+}
+
+/**
+ * The completed octagram's moments on the page, in seconds from its
+ * completion: a held beat while the mechanism opens, then the octagram's
+ * lines catch; the heat reaches the corner pins a while later.
+ */
+const SIGIL_IGNITES_AT = 1.1;
+const SIGIL_PINS_AT = SIGIL_IGNITES_AT + 0.25 + 1.6;
+/** How long the activation plays on the page; it has sunk back into the skin by then. */
+const SIGIL_ACTIVATION_SECONDS = SIGIL_PINS_AT + 0.55;
+/** The page comes loose and turns into the verso as the pins flare, in milliseconds. */
+const VERSO_TURN_AT = Math.round((SIGIL_PINS_AT + 0.05) * 1000);
+
+/**
+ * The octagram taking effect, on the page itself. For a beat after it is
+ * completed nothing is alight: the mechanism opens and the room slowly
+ * darkens. Then its lines catch and smoulder; the heat runs out along the
+ * mechanism's four threads like fuses, toasting the skin behind it, and a
+ * front of heat runs through all of the page's writing. The corner pins
+ * flare as the heat reaches them, and the page comes loose. Everything sinks
+ * back into the skin by the end.
+ */
+function drawSigilActivation(
+  glow: CanvasRenderingContext2D,
+  scorch: CanvasRenderingContext2D | null,
+  width: number,
+  height: number,
+  sigil: Octagram,
+  seconds: number,
+  mechanismPhase: number,
+  writing: { ink: HTMLCanvasElement; scratch: HTMLCanvasElement; soft: HTMLCanvasElement },
+) {
+  const t = seconds;
+  // Seconds since the octagram caught; negative during the beat before.
+  const lit = t - SIGIL_IGNITES_AT;
+  const x = sigil.x * width;
+  const y = sigil.y * height;
+  const sealRadius = sigil.radius * Math.min(width, height);
+  const vertices = octagramVertices(sigil, width, height);
+  const order = crossedOctagramOrder(vertices.length);
+  const threads = mechanismThreads(sigil, width, height, mechanismPhase);
+  // Everything sinks back into the skin before the page comes loose.
+  const remaining = 1 - smoothstep(SIGIL_PINS_AT, SIGIL_PINS_AT + 0.4, t);
+  const fuse = smoothstep(0, 1, clamp(0, (lit - 0.25) / 1.6, 1));
+
+  if (scorch) {
+    scorch.save();
+    scorch.setTransform(1, 0, 0, 1, 0, 0);
+    scorch.globalCompositeOperation = "source-over";
+    scorch.fillStyle = "#fff";
+    scorch.fillRect(0, 0, scorch.canvas.width, scorch.canvas.height);
+    scorch.setTransform(scorch.canvas.width / width, 0, 0, scorch.canvas.height / height, 0, 0);
+    // The room darkens slowly through the beat, until the octagram catches.
+    const dusk = smoothstep(0.1, SIGIL_IGNITES_AT + 0.1, t) * remaining;
+    const level = Math.round(255 * (1 - 0.18 * dusk));
+    scorch.fillStyle = `rgb(${level},${level},${Math.round(level * 0.985)})`;
+    scorch.fillRect(0, 0, width, height);
+    // The skin toasts around the octagram and behind the running heat.
+    const toasted = smoothstep(0.05, 0.9, lit) * remaining;
+    const ring = scorch.createRadialGradient(x, y, sealRadius * 0.4, x, y, sealRadius * 2.1);
+    ring.addColorStop(0, `rgba(196,140,92,${0.5 * toasted})`);
+    ring.addColorStop(1, "rgba(196,140,92,0)");
+    scorch.fillStyle = ring;
+    scorch.fillRect(x - sealRadius * 2.2, y - sealRadius * 2.2, sealRadius * 4.4, sealRadius * 4.4);
+    scorch.lineCap = "round";
+    scorch.lineJoin = "round";
+    scorch.lineWidth = 9;
+    scorch.strokeStyle = `rgba(200,146,96,${0.42 * remaining})`;
+    if (fuse > 0) {
+      scorch.beginPath();
+      threads.forEach((thread) => {
+        const steps = 24;
+        for (let step = 0; step <= steps; step += 1) {
+          const point = threadPoint(thread, (fuse * step) / steps);
+          if (step === 0) scorch.moveTo(point.x, point.y);
+          else scorch.lineTo(point.x, point.y);
+        }
+      });
+      scorch.stroke();
+    }
+    scorch.restore();
+  }
+
+  glow.save();
+  glow.globalCompositeOperation = "lighter";
+  glow.lineCap = "round";
+  glow.lineJoin = "round";
+
+  // The octagram's lines catch, bright, then settle into uneven embers that
+  // cool.
+  if (lit > 0) {
+    const caught = smoothstep(0, 0.12, lit);
+    const flare = caught * Math.exp(-Math.max(0, lit - 0.12) / 0.35);
+    const smoulder = smoothstep(0, 0.2, lit) * (1 - smoothstep(1.2, 2.2, lit));
+    [0, 1].forEach((group) => {
+      const flicker = 0.72 + 0.28 * Math.sin(t * (8.3 + group * 2.9) + group * 2.4);
+      const heat = clamp(0, flare + smoulder * 0.62 * flicker, 1);
+      glow.strokeStyle = emberStyle(heat, (0.35 + 0.65 * heat) * caught * remaining);
+      glow.shadowColor = emberStyle(heat * 0.7, 0.85 * caught * remaining);
+      glow.shadowBlur = 9 + 10 * flare;
+      glow.lineWidth = 1.5 + 1.6 * flare;
+      glow.beginPath();
+      order.forEach((vertexIndex, index) => {
+        if (index % 2 !== group) return;
+        const from = vertices[vertexIndex];
+        const to = vertices[order[(index + 1) % order.length]];
+        glow.moveTo(from.x, from.y);
+        glow.lineTo(to.x, to.y);
+      });
+      glow.stroke();
+    });
+    glow.shadowBlur = 0;
+    // A warm bloom at the octagram's heart as it catches.
+    const bloomRadius = sealRadius * (0.7 + lit * 0.9);
+    const bloom = glow.createRadialGradient(x, y, 0, x, y, bloomRadius);
+    bloom.addColorStop(0, `rgba(255,214,150,${0.55 * flare})`);
+    bloom.addColorStop(0.4, `rgba(232,120,52,${0.22 * flare})`);
+    bloom.addColorStop(1, "rgba(160,60,20,0)");
+    glow.fillStyle = bloom;
+    glow.fillRect(x - bloomRadius, y - bloomRadius, bloomRadius * 2, bloomRadius * 2);
+  }
+
+  // The heat runs out along the threads: a bright tip, a cooling trail.
+  if (fuse > 0) {
+    threads.forEach((thread) => {
+      const tail = threadPoint(thread, Math.max(0, fuse - 0.16));
+      const tip = threadPoint(thread, fuse);
+      const trail = glow.createLinearGradient(tail.x, tail.y, tip.x, tip.y);
+      trail.addColorStop(0, emberStyle(0.2, 0));
+      trail.addColorStop(0.7, emberStyle(0.55, 0.7 * remaining));
+      trail.addColorStop(1, emberStyle(0.95, remaining));
+      glow.strokeStyle = trail;
+      glow.shadowColor = emberStyle(0.6, 0.8 * remaining);
+      glow.shadowBlur = 8;
+      glow.lineWidth = 2.2;
+      glow.beginPath();
+      const steps = 10;
+      for (let step = 0; step <= steps; step += 1) {
+        const point = threadPoint(thread, Math.max(0, fuse - 0.16) + (Math.min(fuse, 0.16) * step) / steps);
+        if (step === 0) glow.moveTo(point.x, point.y);
+        else glow.lineTo(point.x, point.y);
+      }
+      glow.stroke();
+      glow.shadowBlur = 0;
+      if (fuse < 1) {
+        const spark = glow.createRadialGradient(tip.x, tip.y, 0, tip.x, tip.y, 9);
+        spark.addColorStop(0, `rgba(255,236,190,${0.9 * remaining})`);
+        spark.addColorStop(0.35, `rgba(250,146,48,${0.45 * remaining})`);
+        spark.addColorStop(1, "rgba(160,40,0,0)");
+        glow.fillStyle = spark;
+        glow.fillRect(tip.x - 9, tip.y - 9, 18, 18);
+      }
+    });
+  }
+  // The pins flare as the heat reaches them.
+  if (t >= SIGIL_PINS_AT) {
+    const pin = Math.exp(-(t - SIGIL_PINS_AT) / 0.45) * smoothstep(SIGIL_PINS_AT, SIGIL_PINS_AT + 0.08, t) * remaining;
+    glow.strokeStyle = emberStyle(0.9, pin);
+    glow.shadowColor = emberStyle(0.7, pin);
+    glow.shadowBlur = 14;
+    glow.lineWidth = 2;
+    glow.beginPath();
+    threads.forEach((thread) => {
+      glow.moveTo(thread.end.x + thread.pinRadius, thread.end.y);
+      glow.arc(thread.end.x, thread.end.y, thread.pinRadius, 0, Math.PI * 2);
+    });
+    glow.stroke();
+    glow.shadowBlur = 0;
+  }
+
+  // A front of heat runs through all the writing.
+  const reach = Math.max(
+    Math.hypot(x, y),
+    Math.hypot(width - x, y),
+    Math.hypot(x, height - y),
+    Math.hypot(width - x, height - y),
+  );
+  const front = smoothstep(0, 1, clamp(0, (lit - 0.3) / 1.5, 1)) * reach * 1.08;
+  if (front > 0) {
+    const { ink, scratch, soft } = writing;
+    const context = scratch.getContext("2d");
+    const softContext = soft.getContext("2d");
+    if (context && softContext) {
+      const scale = scratch.width / width;
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.globalCompositeOperation = "source-over";
+      context.clearRect(0, 0, scratch.width, scratch.height);
+      context.imageSmoothingQuality = "high";
+      context.drawImage(ink, 0, 0, scratch.width, scratch.height);
+      // The writing takes the heat's colour where the front is passing,
+      // and keeps a dull glow behind it.
+      context.globalCompositeOperation = "source-in";
+      const heat = context.createRadialGradient(x * scale, y * scale, 0, x * scale, y * scale, Math.max(1, (front + 60) * scale));
+      const band = Math.max(0.0001, 60 / (front + 60));
+      heat.addColorStop(0, emberStyle(0.25, 0.3));
+      heat.addColorStop(Math.max(0, 1 - band * 2), emberStyle(0.3, 0.35));
+      heat.addColorStop(Math.max(0, 1 - band), emberStyle(0.9, 1));
+      heat.addColorStop(1, emberStyle(0.4, 0));
+      context.fillStyle = heat;
+      context.fillRect(0, 0, scratch.width, scratch.height);
+      softContext.setTransform(1, 0, 0, 1, 0, 0);
+      softContext.clearRect(0, 0, soft.width, soft.height);
+      softContext.filter = "blur(2px)";
+      softContext.drawImage(scratch, 0, 0, soft.width, soft.height);
+      softContext.filter = "none";
+      glow.globalAlpha = remaining;
+      glow.drawImage(scratch, 0, 0, width, height);
+      glow.globalAlpha = 0.8 * remaining;
+      glow.drawImage(soft, 0, 0, width, height);
+      glow.globalAlpha = 1;
+    }
+  }
+  glow.restore();
+}
+
 function drawOccultMechanism(
   context: CanvasRenderingContext2D,
   width: number,
@@ -3177,33 +3481,17 @@ function drawOccultMechanism(
     context.restore();
   });
 
-  const pageAnchors = [
-    { x: width * 0.15, y: height * 0.21 },
-    { x: width * 0.84, y: height * 0.25 },
-    { x: width * 0.82, y: height * 0.78 },
-    { x: width * 0.17, y: height * 0.81 },
-  ];
   context.shadowBlur = 3 + eased * 6;
-  pageAnchors.forEach((anchor, index) => {
-    const angle = sigil.rotation + index * Math.PI * 0.5 + eased * (index % 2 ? -0.22 : 0.22);
-    const startX = x + Math.cos(angle) * radius * 1.76;
-    const startY = y + Math.sin(angle) * radius * 1.46;
+  mechanismThreads(sigil, width, height, phase).forEach(({ start, control1, control2, end: anchor, angle, pinRadius }) => {
     context.beginPath();
-    context.moveTo(startX, startY);
-    context.bezierCurveTo(
-      startX + (anchor.x - startX) * 0.33,
-      startY + (index % 2 ? -1 : 1) * 36 * eased,
-      anchor.x - (anchor.x - startX) * 0.22,
-      anchor.y + (index % 2 ? 1 : -1) * 26 * eased,
-      anchor.x,
-      anchor.y,
-    );
+    context.moveTo(start.x, start.y);
+    context.bezierCurveTo(control1.x, control1.y, control2.x, control2.y, anchor.x, anchor.y);
     context.stroke();
     context.save();
     context.translate(anchor.x, anchor.y);
     context.rotate(angle * 0.3);
     context.beginPath();
-    context.arc(0, 0, 7 + eased * 5, 0, Math.PI * 2);
+    context.arc(0, 0, pinRadius, 0, Math.PI * 2);
     context.stroke();
     context.beginPath();
     context.moveTo(-5, 0);
@@ -3408,18 +3696,25 @@ function paintScene(
   locale: Locale,
   textRenderer: PhysicalInkTextRenderer | null,
   parchmentRenderer: PhysicalParchmentRenderer | null,
+  /**
+   * For the verso's layers: write the ink with no lettering in it, and stop
+   * once the ink is written, leaving the screen as it was.
+   */
+  options: { omitLettering?: boolean; inkOnly?: boolean } = {},
 ) {
   const context = canvas.getContext("2d");
   if (!context || size.width <= 0 || size.height <= 0) return;
-  canvas.dataset.parchmentRenderer = parchmentRenderer?.available ? "height-field" : "canvas-fallback";
-  canvas.dataset.textRenderer = textRenderer?.available ? "troika-sdf" : "canvas-fallback";
-  context.setTransform(1, 0, 0, 1, 0, 0);
-  context.clearRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(
-    parchmentRenderer?.available ? deskLayer(canvas, size) : materialLayer(canvas, size),
-    0,
-    0,
-  );
+  if (!options.inkOnly) {
+    canvas.dataset.parchmentRenderer = parchmentRenderer?.available ? "height-field" : "canvas-fallback";
+    canvas.dataset.textRenderer = textRenderer?.available ? "troika-sdf" : "canvas-fallback";
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(
+      parchmentRenderer?.available ? deskLayer(canvas, size) : materialLayer(canvas, size),
+      0,
+      0,
+    );
+  }
 
   const inkSurface = inkSurfaceLayer(canvas, size);
   const inkContext = inkSurface.canvas.getContext("2d");
@@ -3453,18 +3748,18 @@ function paintScene(
     const textCanvas = textRenderer.renderFrame(gpuText.runs, size, inkSurface.surface);
     if (!textRenderer.available) {
       inkContext.restore();
-      paintScene(canvas, size, state, content, locale, null, parchmentRenderer);
+      paintScene(canvas, size, state, content, locale, null, parchmentRenderer, options);
       return;
     }
     inkContext.setTransform(1, 0, 0, 1, 0, 0);
-    inkContext.drawImage(textCanvas, 0, 0);
+    if (!options.omitLettering) inkContext.drawImage(textCanvas, 0, 0);
     const glyphContext = inkSurface.glyph.getContext("2d");
     if (glyphContext) {
       glyphContext.clearRect(0, 0, inkSurface.glyph.width, inkSurface.glyph.height);
       glyphContext.drawImage(textCanvas, 0, 0);
     }
     inkContext.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
-    drawPendingInk(inkContext, textRenderer.pendingRuns);
+    if (!options.omitLettering) drawPendingInk(inkContext, textRenderer.pendingRuns);
     drawUserInk(inkContext, state, inkSurface);
     absorbPalimpsestInk(inkContext, turn.absorption, inkSurface.absorption, inkSurface.capillary);
     drawMagic(inkContext, size.width, size.height, state.cast, state.magicPhase, locale, magicPoints, state.ritual, {
@@ -3490,6 +3785,7 @@ function paintScene(
   inkContext.globalAlpha = 0.78;
   inkContext.drawImage(inkSurface.grooves, 0, 0);
   inkContext.restore();
+  if (options.inkOnly) return;
 
   const scorch = Math.min(state.scorch, turn.scorch);
   if (parchmentRenderer?.available) {
@@ -3512,7 +3808,7 @@ function paintScene(
       scorch,
     });
     if (!parchmentRenderer.available) {
-      paintScene(canvas, size, state, content, locale, textRenderer, null);
+      paintScene(canvas, size, state, content, locale, textRenderer, null, options);
       return;
     }
     drawPhysicalSurface(context, canvas, size, physicalSurface);
@@ -3731,618 +4027,29 @@ const STYLES = `
   }
   .canvas-grimoire-stage[data-verso] .canvas-grimoire-surface,
   .canvas-grimoire-stage[data-verso] .canvas-grimoire-hint {
-    transform-origin: 50% 50%;
-    backface-visibility: hidden;
-    will-change: transform, filter, opacity;
+    will-change: opacity;
   }
+  /*
+   * The verso draws the turn itself, from a first frame identical to the page
+   * (the octagram's effect and the darkened room included). The page goes
+   * out under it, and is back under it before it leaves.
+   */
   .canvas-grimoire-stage[data-verso="entering"] .canvas-grimoire-surface,
-  .canvas-grimoire-stage[data-verso="entering"] .canvas-grimoire-hint {
-    animation: grimoire-folio-turn-out 3.1s cubic-bezier(.68, .01, .18, 1) both;
+  .canvas-grimoire-stage[data-verso="entering"] .canvas-grimoire-hint,
+  .canvas-grimoire-stage[data-verso="entering"] .canvas-grimoire-scorch-hint {
+    visibility: visible;
+    animation: grimoire-folio-handed-over .7s linear both;
   }
   .canvas-grimoire-stage[data-verso="active"] .canvas-grimoire-surface,
   .canvas-grimoire-stage[data-verso="active"] .canvas-grimoire-hint,
   .canvas-grimoire-stage[data-verso="recalling"] .canvas-grimoire-surface,
   .canvas-grimoire-stage[data-verso="recalling"] .canvas-grimoire-hint {
     opacity: 0;
-    transform: rotateY(-180deg) scale(.9);
   }
-  .canvas-grimoire-stage[data-verso="closing"] .canvas-grimoire-surface,
-  .canvas-grimoire-stage[data-verso="closing"] .canvas-grimoire-hint {
-    animation: grimoire-folio-turn-in 2.2s cubic-bezier(.62, .02, .18, 1) both;
+  @keyframes grimoire-folio-handed-over {
+    0%, 55% { opacity: 1; }
+    100% { opacity: 0; }
   }
-  @keyframes grimoire-folio-turn-out {
-    0% { opacity: 1; transform: rotateY(0deg) scale(1); filter: brightness(1); }
-    35% { opacity: 1; transform: rotateY(-38deg) scale(.97); filter: brightness(.72) contrast(1.08); }
-    62% { opacity: .72; transform: rotateY(-104deg) scale(.93); filter: brightness(.38) contrast(1.35); }
-    100% { opacity: 0; transform: rotateY(-180deg) scale(.9); filter: brightness(.12) contrast(1.5); }
-  }
-  @keyframes grimoire-folio-turn-in {
-    0% { opacity: 0; transform: rotateY(-180deg) scale(.9); filter: brightness(.18) contrast(1.45); }
-    48% { opacity: .76; transform: rotateY(-72deg) scale(.95); filter: brightness(.6) contrast(1.18); }
-    100% { opacity: 1; transform: rotateY(0deg) scale(1); filter: brightness(1) contrast(1); }
-  }
-  .verso-exploded {
-    position: absolute;
-    inset: 0;
-    z-index: 8;
-    overflow: hidden;
-    background:
-      radial-gradient(circle at 50% 48%, rgba(18, 70, 88, .22), transparent 44%),
-      linear-gradient(145deg, #020608 0%, #030a0f 54%, #010304 100%);
-    color: #c9f6ff;
-    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    letter-spacing: .08em;
-    isolation: isolate;
-  }
-  .verso-exploded[data-phase="priming"] {
-    visibility: hidden;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .verso-exploded::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 2;
-    pointer-events: none;
-    background:
-      linear-gradient(rgba(88, 222, 248, .024) 1px, transparent 1px) 0 0 / 100% 4px,
-      radial-gradient(circle at 50% 50%, transparent 48%, rgba(0, 0, 0, .58) 100%);
-    mix-blend-mode: screen;
-  }
-  .verso-exploded::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 1;
-    pointer-events: none;
-    border: 1px solid rgba(98, 224, 250, .13);
-    box-shadow: inset 0 0 140px rgba(0, 3, 5, .82);
-  }
-  .verso-exploded[data-phase="entering"] {
-    animation: verso-space-in 3.1s cubic-bezier(.68, .01, .18, 1) both;
-  }
-  .verso-exploded[data-phase="closing"] {
-    animation: verso-space-out 2.2s cubic-bezier(.62, .02, .18, 1) both;
-  }
-  @keyframes verso-space-in {
-    0% { opacity: 0; transform: rotateY(180deg) scale(.9); filter: brightness(.18); }
-    52% { opacity: .8; transform: rotateY(68deg) scale(.95); filter: brightness(.68); }
-    100% { opacity: 1; transform: rotateY(0deg) scale(1); filter: brightness(1); }
-  }
-  @keyframes verso-space-out {
-    0% { opacity: 1; transform: rotateY(0deg) scale(1); }
-    48% { opacity: .72; transform: rotateY(86deg) scale(.94); }
-    100% { opacity: 0; transform: rotateY(180deg) scale(.9); }
-  }
-  .verso-exploded-canvas {
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    touch-action: none;
-  }
-  .verso-hud-header,
-  .verso-layer-readout,
-  .verso-telemetry,
-  .verso-instruction,
-  .verso-return,
-  .verso-inspector,
-  .verso-hold-indicator {
-    position: absolute;
-    z-index: 3;
-  }
-  .verso-hold-indicator {
-    --hold-x: 0px;
-    --hold-y: 0px;
-    --hold-progress: 0deg;
-    top: 0;
-    left: 0;
-    display: grid;
-    width: 58px;
-    height: 58px;
-    place-items: center;
-    border-radius: 50%;
-    opacity: 0;
-    pointer-events: none;
-    transform: translate3d(calc(var(--hold-x) - 29px), calc(var(--hold-y) - 29px), 0) scale(.78);
-    transition: opacity 90ms linear, transform 160ms cubic-bezier(.2, .8, .2, 1);
-  }
-  .verso-hold-indicator[data-active="true"] {
-    opacity: 1;
-    transform: translate3d(calc(var(--hold-x) - 29px), calc(var(--hold-y) - 29px), 0) scale(1);
-  }
-  .verso-hold-indicator::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    background: conic-gradient(from -90deg, rgba(164, 246, 255, .98) var(--hold-progress), rgba(82, 216, 244, .14) 0);
-    filter: drop-shadow(0 0 7px rgba(93, 228, 255, .62));
-    -webkit-mask: radial-gradient(circle, transparent 57%, #000 59%);
-    mask: radial-gradient(circle, transparent 57%, #000 59%);
-  }
-  .verso-hold-indicator::after {
-    content: "";
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: #e7fcff;
-    box-shadow: 0 0 12px 3px rgba(95, 229, 255, .72);
-  }
-  .verso-hold-indicator i {
-    position: absolute;
-    inset: 9px;
-    border: 1px solid rgba(107, 228, 251, .24);
-    border-radius: 50%;
-  }
-  .verso-hold-indicator span {
-    position: absolute;
-    top: 66px;
-    left: 50%;
-    width: max-content;
-    color: rgba(193, 244, 253, .72);
-    font-size: .48rem;
-    letter-spacing: .18em;
-    transform: translateX(-50%);
-    text-shadow: 0 0 8px rgba(75, 214, 244, .5);
-  }
-  .verso-focus-viewport {
-    position: absolute;
-    z-index: 2;
-    top: 12%;
-    bottom: 12%;
-    left: 2.5%;
-    width: 57%;
-    box-sizing: border-box;
-    overflow: hidden;
-    border: 1px solid rgba(106, 225, 247, .14);
-    background:
-      radial-gradient(ellipse at center, rgba(41, 134, 157, .1), transparent 68%),
-      linear-gradient(90deg, rgba(91, 222, 248, .018) 1px, transparent 1px) 0 0 / 32px 100%,
-      linear-gradient(rgba(91, 222, 248, .018) 1px, transparent 1px) 0 0 / 100% 32px;
-    box-shadow: inset 0 0 90px rgba(1, 7, 10, .56), 0 0 34px rgba(11, 72, 91, .12);
-    pointer-events: auto;
-    animation: verso-focus-in 520ms cubic-bezier(.18, .86, .2, 1) both;
-  }
-  .verso-focus-viewport > canvas {
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    touch-action: none;
-    cursor: grab;
-  }
-  .verso-focus-viewport > canvas[data-dragging="true"] { cursor: grabbing; }
-  .verso-focus-viewport > canvas:focus-visible {
-    outline: 1px solid rgba(122, 235, 255, .66);
-    outline-offset: -8px;
-  }
-  .verso-focus-viewport::before,
-  .verso-focus-viewport::after {
-    content: "";
-    position: absolute;
-    pointer-events: none;
-  }
-  .verso-focus-viewport::before {
-    inset: 7px;
-    border: 1px solid rgba(107, 229, 252, .055);
-  }
-  .verso-focus-viewport::after {
-    top: -20%;
-    bottom: -20%;
-    left: -8%;
-    width: 20%;
-    background: linear-gradient(90deg, transparent, rgba(120, 235, 255, .055), transparent);
-    transform: skewX(-12deg);
-    animation: verso-focus-scan 5.8s ease-in-out infinite;
-  }
-  .verso-focus-viewport > span {
-    position: absolute;
-    top: 14px;
-    left: 18px;
-    color: rgba(130, 226, 245, .42);
-    font-size: .48rem;
-    letter-spacing: .18em;
-    pointer-events: none;
-    text-shadow: 0 0 12px rgba(3, 10, 14, .96);
-  }
-  .verso-focus-viewport > small {
-    position: absolute;
-    z-index: 2;
-    right: 18px;
-    bottom: 13px;
-    color: rgba(142, 224, 240, .48);
-    font-size: .45rem;
-    font-weight: 400;
-    letter-spacing: .12em;
-    pointer-events: none;
-    text-shadow: 0 0 10px #02080b;
-  }
-  .verso-focus-viewport > small b {
-    color: rgba(220, 249, 255, .76);
-    font-weight: 500;
-  }
-  .verso-height-modes {
-    position: absolute;
-    z-index: 4;
-    top: 11px;
-    right: 14px;
-    display: flex;
-    gap: 2px;
-    padding: 2px;
-    border: 1px solid rgba(104, 225, 249, .16);
-    background: rgba(1, 8, 12, .76);
-    backdrop-filter: blur(8px);
-  }
-  .verso-height-modes button {
-    border: 0;
-    padding: 6px 8px;
-    background: transparent;
-    color: rgba(135, 222, 239, .52);
-    font: .44rem/1 ui-monospace, "SFMono-Regular", Menlo, monospace;
-    letter-spacing: .12em;
-    cursor: pointer;
-  }
-  .verso-height-modes button:hover,
-  .verso-height-modes button:focus-visible {
-    color: rgba(224, 250, 255, .94);
-    outline: 1px solid rgba(116, 232, 254, .42);
-    outline-offset: -1px;
-  }
-  .verso-height-modes button[aria-pressed="true"] {
-    background: rgba(84, 211, 238, .14);
-    color: rgba(224, 250, 255, .92);
-    box-shadow: inset 0 -1px rgba(117, 232, 254, .66), 0 0 12px rgba(78, 216, 244, .12);
-  }
-  .verso-focus-viewport > i {
-    position: absolute;
-    width: 22px;
-    height: 22px;
-    border-color: rgba(115, 232, 254, .52);
-    border-style: solid;
-    pointer-events: none;
-  }
-  .verso-focus-viewport > i:nth-of-type(1) { top: 7px; left: 7px; border-width: 1px 0 0 1px; }
-  .verso-focus-viewport > i:nth-of-type(2) { top: 7px; right: 7px; border-width: 1px 1px 0 0; }
-  .verso-focus-viewport > i:nth-of-type(3) { right: 7px; bottom: 7px; border-width: 0 1px 1px 0; }
-  .verso-focus-viewport > i:nth-of-type(4) { bottom: 7px; left: 7px; border-width: 0 0 1px 1px; }
-  @keyframes verso-focus-in {
-    from { opacity: 0; transform: scale(.97); }
-    to { opacity: 1; transform: scale(1); }
-  }
-  @keyframes verso-focus-scan {
-    0%, 18% { transform: translateX(0) skewX(-12deg); opacity: 0; }
-    38% { opacity: 1; }
-    75%, 100% { transform: translateX(620%) skewX(-12deg); opacity: 0; }
-  }
-  .verso-hud-header {
-    top: clamp(24px, 5vh, 52px);
-    left: clamp(24px, 5vw, 70px);
-    display: grid;
-    gap: 7px;
-    pointer-events: none;
-  }
-  .verso-hud-header::before,
-  .verso-layer-readout::before {
-    content: "";
-    width: 42px;
-    height: 1px;
-    margin-bottom: 3px;
-    background: linear-gradient(90deg, #78eaff, transparent);
-    box-shadow: 0 0 12px rgba(95, 226, 255, .7);
-  }
-  .verso-hud-header span,
-  .verso-layer-readout span,
-  .verso-telemetry,
-  .verso-instruction {
-    color: rgba(131, 226, 245, .62);
-    font-size: clamp(.56rem, .82vw, .7rem);
-  }
-  .verso-hud-header strong {
-    color: rgba(221, 250, 255, .92);
-    font-size: clamp(.9rem, 1.6vw, 1.18rem);
-    font-weight: 500;
-    letter-spacing: .18em;
-    text-shadow: 0 0 18px rgba(84, 222, 248, .34);
-  }
-  .verso-layer-readout {
-    top: 50%;
-    right: clamp(22px, 4.5vw, 68px);
-    display: grid;
-    width: min(270px, 25vw);
-    gap: 7px;
-    transform: translateY(-50%);
-    pointer-events: none;
-  }
-  .verso-layer-readout strong {
-    color: rgba(218, 248, 255, .94);
-    font-size: clamp(.8rem, 1.3vw, 1rem);
-    font-weight: 500;
-    text-shadow: 0 0 16px rgba(80, 221, 250, .38);
-  }
-  .verso-layer-readout em {
-    margin-bottom: 9px;
-    color: rgba(185, 91, 69, .8);
-    font-size: clamp(.57rem, .8vw, .67rem);
-    font-style: normal;
-  }
-  .verso-layer-readout small {
-    color: rgba(140, 218, 234, .54);
-    font-size: clamp(.52rem, .72vw, .62rem);
-    line-height: 1.35;
-  }
-  .verso-layer-readout .verso-layer-kind {
-    width: max-content;
-    margin-top: -2px;
-    color: rgba(185, 91, 69, .82);
-    font-size: .45rem;
-    letter-spacing: .16em;
-  }
-  .verso-layer-readout .verso-layer-evidence {
-    width: max-content;
-    margin: 1px 0 5px;
-    border: 1px solid rgba(118, 232, 255, .22);
-    padding: 3px 5px;
-    color: rgba(178, 237, 248, .7);
-    font-size: .46rem;
-    letter-spacing: .14em;
-  }
-  .verso-exploded[data-inspecting="true"] .verso-layer-readout,
-  .verso-exploded[data-inspecting="true"] .verso-instruction {
-    opacity: 0;
-    transition: opacity 240ms ease;
-  }
-  .verso-inspector {
-    top: clamp(86px, 12vh, 128px);
-    right: clamp(24px, 4.5vw, 68px);
-    bottom: clamp(94px, 12vh, 126px);
-    width: min(390px, 34vw);
-    box-sizing: border-box;
-    overflow: auto;
-    padding: 24px 28px 24px 32px;
-    border: 1px solid rgba(100, 224, 248, .22);
-    background:
-      linear-gradient(90deg, rgba(93, 225, 251, .09) 1px, transparent 1px) 0 0 / 24px 100%,
-      linear-gradient(rgba(93, 225, 251, .055) 1px, transparent 1px) 0 0 / 100% 24px,
-      rgba(3, 12, 18, .82);
-    box-shadow: 0 0 58px rgba(8, 61, 78, .25), inset 2px 0 rgba(105, 230, 255, .16);
-    backdrop-filter: blur(11px);
-    animation: verso-inspector-in 480ms cubic-bezier(.18, .86, .2, 1) both;
-  }
-  .verso-inspector::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 1px;
-    height: 100%;
-    background: linear-gradient(transparent, #77e9ff, transparent);
-    box-shadow: 0 0 18px rgba(96, 228, 255, .68);
-  }
-  @keyframes verso-inspector-in {
-    from { opacity: 0; transform: translateX(28px); }
-    to { opacity: 1; transform: translateX(0); }
-  }
-  .verso-inspector-index {
-    margin-bottom: 12px;
-    color: rgba(130, 226, 245, .58);
-    font-size: .57rem;
-    letter-spacing: .18em;
-  }
-  .verso-inspector-evidence {
-    width: max-content;
-    margin: -2px 0 10px;
-    border: 1px solid rgba(117, 230, 252, .28);
-    padding: 4px 7px;
-    color: rgba(184, 239, 249, .74);
-    font-size: .48rem;
-    letter-spacing: .15em;
-  }
-  .verso-inspector h2 {
-    margin: 0;
-    color: rgba(225, 250, 255, .96);
-    font-size: clamp(1rem, 1.7vw, 1.35rem);
-    font-weight: 500;
-    letter-spacing: .14em;
-    text-shadow: 0 0 20px rgba(83, 222, 249, .4);
-  }
-  .verso-inspector-subtitle {
-    margin: 7px 0 20px;
-    color: rgba(185, 91, 69, .86);
-    font-size: .62rem;
-    letter-spacing: .16em;
-  }
-  .verso-inspector-summary {
-    margin: 0 0 20px;
-    color: rgba(190, 231, 239, .73);
-    font-family: system-ui, -apple-system, sans-serif;
-    font-size: .77rem;
-    letter-spacing: .045em;
-    line-height: 1.85;
-  }
-  .verso-inspector dl {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 1px;
-    margin: 0 0 24px;
-    background: rgba(91, 215, 239, .18);
-  }
-  .verso-inspector dl div {
-    min-width: 0;
-    padding: 10px;
-    background: rgba(4, 15, 21, .92);
-  }
-  .verso-inspector dt {
-    color: rgba(111, 210, 230, .46);
-    font-size: .46rem;
-  }
-  .verso-inspector dd {
-    margin: 5px 0 0;
-    overflow-wrap: anywhere;
-    color: rgba(216, 247, 252, .87);
-    font-size: .57rem;
-    line-height: 1.35;
-  }
-  .verso-inspector h3 {
-    margin: 0 0 11px;
-    color: rgba(132, 226, 244, .62);
-    font-size: .56rem;
-    font-weight: 500;
-    letter-spacing: .18em;
-  }
-  .verso-inspector ol {
-    margin: 0 0 20px;
-    padding: 0;
-    list-style: none;
-    counter-reset: process;
-  }
-  .verso-inspector li {
-    position: relative;
-    padding: 7px 0 7px 34px;
-    border-top: 1px solid rgba(91, 214, 238, .11);
-    color: rgba(171, 222, 232, .68);
-    font-size: .61rem;
-    line-height: 1.45;
-    counter-increment: process;
-  }
-  .verso-inspector li::before {
-    content: "0" counter(process);
-    position: absolute;
-    left: 2px;
-    color: rgba(185, 91, 69, .8);
-  }
-  .verso-inspector pre {
-    margin: 0 0 22px;
-    overflow: auto;
-    padding: 13px;
-    border-left: 1px solid rgba(119, 232, 253, .34);
-    background: rgba(0, 5, 8, .66);
-    color: rgba(158, 229, 242, .72);
-    font: .56rem/1.75 ui-monospace, "SFMono-Regular", Menlo, monospace;
-    letter-spacing: 0;
-  }
-  .verso-inspector-release {
-    position: sticky;
-    z-index: 2;
-    top: -24px;
-    display: flex;
-    width: 100%;
-    align-items: center;
-    gap: 10px;
-    margin: -8px 0 24px;
-    border: 0;
-    border-bottom: 1px solid rgba(105, 229, 253, .36);
-    padding: 14px 0 11px;
-    background: linear-gradient(90deg, rgba(3, 12, 18, .98) 72%, transparent);
-    color: rgba(209, 247, 255, .86);
-    font: inherit;
-    font-size: .6rem;
-    letter-spacing: .16em;
-    cursor: pointer;
-  }
-  .verso-inspector-release span {
-    color: rgba(185, 91, 69, .92);
-    font-size: .85rem;
-    transition: transform 180ms ease;
-  }
-  .verso-inspector-release:hover,
-  .verso-inspector-release:focus-visible {
-    color: #effdff;
-    text-shadow: 0 0 12px rgba(97, 230, 255, .76);
-    outline: none;
-  }
-  .verso-inspector-release:hover span,
-  .verso-inspector-release:focus-visible span { transform: translateX(-4px); }
-  .verso-exploded[data-inspecting="true"] .verso-exploded-canvas { cursor: default !important; }
-  .verso-exploded[data-inspecting="true"] > .verso-exploded-canvas {
-    opacity: .08;
-    transition: opacity 360ms ease;
-  }
-  .verso-telemetry {
-    left: clamp(24px, 5vw, 70px);
-    bottom: clamp(76px, 10vh, 108px);
-    display: grid;
-    gap: 6px;
-    pointer-events: none;
-  }
-  .verso-telemetry span:first-child { color: rgba(185, 91, 69, .88); }
-  .verso-instruction {
-    right: clamp(24px, 4.5vw, 68px);
-    bottom: clamp(76px, 10vh, 108px);
-    max-width: min(520px, 46vw);
-    margin: 0;
-    line-height: 1.5;
-    text-align: right;
-    pointer-events: none;
-  }
-  .verso-return {
-    right: clamp(24px, 4.5vw, 68px);
-    bottom: clamp(24px, 4vh, 46px);
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    border: 0;
-    padding: 8px 0 8px 12px;
-    background: transparent;
-    color: rgba(209, 247, 255, .86);
-    font-size: clamp(.65rem, .9vw, .76rem);
-    letter-spacing: .16em;
-    cursor: pointer;
-  }
-  .verso-return i {
-    position: relative;
-    width: 28px;
-    height: 28px;
-    border: 1px solid rgba(96, 224, 250, .5);
-    border-radius: 50%;
-    box-shadow: 0 0 14px rgba(62, 202, 234, .18), inset 0 0 10px rgba(62, 202, 234, .12);
-  }
-  .verso-return i::before {
-    content: "";
-    position: absolute;
-    top: 7px;
-    left: 8px;
-    width: 9px;
-    height: 9px;
-    border-bottom: 1px solid currentColor;
-    border-left: 1px solid currentColor;
-    transform: rotate(45deg);
-  }
-  .verso-return::after {
-    content: "";
-    position: absolute;
-    right: 0;
-    bottom: 2px;
-    left: 12px;
-    height: 1px;
-    background: linear-gradient(90deg, rgba(105, 230, 255, .62), transparent);
-    transform: scaleX(.24);
-    transform-origin: right;
-    transition: transform 220ms ease;
-  }
-  .verso-return:hover::after,
-  .verso-return:focus-visible::after { transform: scaleX(1); }
-  .verso-return:hover i,
-  .verso-return:focus-visible i {
-    color: #e7fbff;
-    border-color: rgba(132, 237, 255, .9);
-    box-shadow: 0 0 24px rgba(62, 202, 234, .42), inset 0 0 14px rgba(62, 202, 234, .18);
-  }
-  .verso-return:focus-visible {
-    outline: 1px solid rgba(112, 231, 255, .72);
-    outline-offset: 7px;
-  }
-  .verso-return:disabled {
-    cursor: wait;
-    opacity: .58;
-  }
-  .verso-return:disabled i { animation: verso-recall-spin 1.2s linear infinite; }
-  @keyframes verso-recall-spin { to { transform: rotate(-360deg); } }
   .canvas-grimoire-language {
     position: absolute;
     z-index: 4;
@@ -4502,77 +4209,12 @@ const STYLES = `
       padding: 8px 0;
       font-size: .74rem;
     }
-    .verso-hud-header {
-      top: 22px;
-      left: 22px;
-    }
-    .verso-layer-readout {
-      top: auto;
-      right: auto;
-      bottom: 112px;
-      left: 22px;
-      width: min(70vw, 280px);
-      transform: none;
-    }
-    .verso-layer-readout small,
-    .verso-layer-readout em { display: none; }
-    .verso-inspector {
-      top: 51%;
-      right: 18px;
-      bottom: 82px;
-      left: 18px;
-      width: auto;
-      padding: 20px 20px 22px 24px;
-      background: rgba(3, 12, 18, .9);
-    }
-    .verso-focus-viewport {
-      top: 62px;
-      right: 14px;
-      bottom: auto;
-      left: 14px;
-      width: auto;
-      height: calc(44% - 62px);
-      min-height: 230px;
-    }
-    .verso-height-modes {
-      top: 36px;
-      right: 10px;
-    }
-    .verso-height-modes button {
-      padding: 5px 6px;
-      font-size: .4rem;
-    }
-    .verso-inspector-release {
-      top: -20px;
-      margin-top: -7px;
-    }
-    .verso-inspector dl { grid-template-columns: 1fr 1fr 1fr; }
-    .verso-exploded[data-inspecting="true"] .verso-hud-header,
-    .verso-exploded[data-inspecting="true"] .verso-telemetry { opacity: .18; }
-    .verso-telemetry {
-      top: 88px;
-      bottom: auto;
-      left: 22px;
-    }
-    .verso-telemetry span:nth-child(3),
-    .verso-telemetry span:nth-child(4) { display: none; }
-    .verso-instruction {
-      right: 22px;
-      bottom: 112px;
-      max-width: 48vw;
-      font-size: .5rem;
-    }
-    .verso-return {
-      right: 22px;
-      bottom: 30px;
-    }
   }
   @media (prefers-reduced-motion: reduce) {
     .canvas-grimoire-action { scroll-behavior: auto; }
     .canvas-grimoire-product-links { animation: none; }
     .canvas-grimoire-stage[data-verso] .canvas-grimoire-surface,
-    .canvas-grimoire-stage[data-verso] .canvas-grimoire-hint,
-    .verso-exploded { animation-duration: 1ms !important; }
+    .canvas-grimoire-stage[data-verso] .canvas-grimoire-hint { animation-duration: 1ms !important; }
   }
 `;
 
@@ -4636,19 +4278,14 @@ export function CanvasGrimoireExperience({
   const circleLearnedRef = useRef(false);
   /** Set once the reader has turned a page: the circle then comes first, the arrow later. */
   const pageTurnedRef = useRef(false);
+  /** The circle that summoned the octagram, kept for the verso's layer of the reader's ink. */
+  const circleStrokeRef = useRef<InkPoint[]>([]);
   const [scorchPhase, setScorchPhase] = useState<"dark" | "rising" | "settled">("dark");
   const [active, setActive] = useState(0);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [announcement, setAnnouncement] = useState<string>(COPY[locale].keyboard);
   const [versoPhase, setVersoPhase] = useState<"surface" | "priming" | VersoPhase>("surface");
-  const [versoTrace, setVersoTrace] = useState<VersoTracePoint[]>([]);
-  const [versoSources, setVersoSources] = useState<{
-    albedo: HTMLCanvasElement;
-    height: HTMLCanvasElement;
-    ink: HTMLCanvasElement;
-    absorption: HTMLCanvasElement;
-    glyph: HTMLCanvasElement | null;
-  } | null>(null);
+  const [versoPipeline, setVersoPipeline] = useState<VersoPipeline | null>(null);
 
   const labels = useMemo(
     () => VIEW_IDS.map((view) => chapterLabel(view, content, locale)),
@@ -4838,18 +4475,41 @@ export function CanvasGrimoireExperience({
     versoTimersRef.current = [];
   }, []);
 
+  // The turn starts once it is due and the verso has its sheets on the GPU;
+  // a turn that started earlier would upload them in its first frames.
+  const versoPrimedRef = useRef(false);
+  const turnDueRef = useRef(false);
+  const startTurn = useCallback(() => {
+    turnDueRef.current = false;
+    setVersoPhase("entering");
+    versoTimersRef.current.push(window.setTimeout(() => setVersoPhase("active"), VERSO_TIMINGS.entering));
+  }, []);
+  const handleVersoPrimed = useCallback(() => {
+    versoPrimedRef.current = true;
+    if (turnDueRef.current) startTurn();
+  }, [startTurn]);
   const openVerso = useCallback(() => {
     clearVersoTimers();
+    versoPrimedRef.current = false;
+    turnDueRef.current = false;
     setVersoPhase("priming");
     if (reducedMotionRef.current) {
       setVersoPhase("active");
       return;
     }
+    // The octagram takes effect on the page first; the page comes loose as
+    // the heat reaches the corner pins. If the verso is still not ready well
+    // after that, the turn goes ahead without waiting further.
     versoTimersRef.current = [
-      window.setTimeout(() => setVersoPhase("entering"), 2380),
-      window.setTimeout(() => setVersoPhase("active"), 5480),
+      window.setTimeout(() => {
+        if (versoPrimedRef.current) startTurn();
+        else turnDueRef.current = true;
+      }, VERSO_TURN_AT),
+      window.setTimeout(() => {
+        if (turnDueRef.current) startTurn();
+      }, VERSO_TURN_AT + 2500),
     ];
-  }, [clearVersoTimers]);
+  }, [clearVersoTimers, startTurn]);
 
   const returnToSurface = useCallback(() => {
     clearVersoTimers();
@@ -4861,11 +4521,11 @@ export function CanvasGrimoireExperience({
       return;
     }
     versoTimersRef.current = [
-      window.setTimeout(() => setVersoPhase("closing"), 1700),
+      window.setTimeout(() => setVersoPhase("closing"), VERSO_TIMINGS.recalling),
       window.setTimeout(() => {
         setVersoPhase("surface");
         setAnnouncement(COPY[locale].keyboard);
-      }, 3900),
+      }, VERSO_TIMINGS.recalling + VERSO_TIMINGS.closing),
     ];
   }, [clearVersoTimers, locale]);
 
@@ -4886,14 +4546,64 @@ export function CanvasGrimoireExperience({
     clearTracingHint();
   }, [clearTracingHint]);
 
-  const playRitualBurst = useCallback((sigil: Octagram, kind: "summon" | "unseal") => {
+  /** The completed octagram takes effect on the page itself; the verso follows. */
+  const playSigilActivation = useCallback((sigil: Octagram) => {
+    cancelTracingHint();
+    if (reducedMotionRef.current) return;
+    const canvas = hintCanvasRef.current;
+    const context = canvas?.getContext("2d");
+    const mainCanvas = canvasRef.current;
+    if (!canvas || !context || !mainCanvas) return;
+    const serial = sigil.serial;
+    const scorchCanvas = scorchHintCanvasRef.current;
+    const scorchContext = scorchCanvas?.getContext("2d") ?? null;
+    const size = sizeRef.current;
+    const scratch = document.createElement("canvas");
+    scratch.width = Math.max(1, Math.round(size.width / 2));
+    scratch.height = Math.max(1, Math.round(size.height / 2));
+    const soft = document.createElement("canvas");
+    soft.width = scratch.width;
+    soft.height = scratch.height;
+    const writing = { ink: inkSurfaceLayer(mainCanvas, size).canvas, scratch, soft };
+    const started = performance.now();
+    let lastPaint = 0;
+    hintModeRef.current = "burst";
+    const clearScorch = () => {
+      if (!scorchCanvas || !scorchContext) return;
+      scorchContext.setTransform(1, 0, 0, 1, 0, 0);
+      scorchContext.clearRect(0, 0, scorchCanvas.width, scorchCanvas.height);
+    };
+    const activate = (now: number) => {
+      const currentSigil = visualRef.current.ritual.sigil;
+      const seconds = (now - started) / 1000;
+      if (!currentSigil || currentSigil.serial !== serial || seconds >= SIGIL_ACTIVATION_SECONDS) {
+        hintAnimationRef.current = null;
+        hintModeRef.current = null;
+        clearTracingHint();
+        clearScorch();
+        return;
+      }
+      if (now - lastPaint >= 20) {
+        lastPaint = now;
+        const current = sizeRef.current;
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.setTransform(current.dpr, 0, 0, current.dpr, 0, 0);
+        drawSigilActivation(context, scorchContext, current.width, current.height, sigil, seconds, visualRef.current.ritual.mechanismPhase, writing);
+      }
+      hintAnimationRef.current = requestAnimationFrame(activate);
+    };
+    hintAnimationRef.current = requestAnimationFrame(activate);
+  }, [cancelTracingHint, clearTracingHint]);
+
+  const playRitualBurst = useCallback((sigil: Octagram) => {
     cancelTracingHint();
     if (reducedMotionRef.current) return;
     const canvas = hintCanvasRef.current;
     const context = canvas?.getContext("2d");
     if (!canvas || !context) return;
     const serial = sigil.serial;
-    const duration = kind === "unseal" ? 1850 : 1120;
+    const duration = 1120;
     const started = performance.now();
     let lastPaint = 0;
     hintModeRef.current = "burst";
@@ -4914,7 +4624,7 @@ export function CanvasGrimoireExperience({
         context.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
         const mainCanvas = canvasRef.current;
         const material = mainCanvas ? inkSurfaceLayer(mainCanvas, size) : null;
-        drawRitualCompletionBurst(context, size.width, size.height, sigil, phase, kind, material);
+        drawRitualCompletionBurst(context, size.width, size.height, sigil, phase, material);
         if (phase >= 1) {
           hintAnimationRef.current = null;
           hintModeRef.current = null;
@@ -5506,6 +5216,272 @@ export function CanvasGrimoireExperience({
     };
   }, [returnToSurface, versoPhase]);
 
+
+  /**
+   * Takes the front page apart into the visual elements it is stacked from.
+   * Each layer is drawn by the page's own code with everything else left out;
+   * the page is then painted back as it was. The work is spread over a few
+   * frames so the octagram's burst keeps its frame rate.
+   */
+  const buildVisualLayers = async (sourceCanvas: HTMLCanvasElement, readerStrokes: InkPoint[][]): Promise<VisualLayerSet> => {
+    // Each step waits two frames, so the GPU work of one step is done before
+    // the next adds its own on top of a frame of the burst.
+    const nextFrame = () => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+    // Let the burst take its first frames before any of this.
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 260));
+    const size = sizeRef.current;
+    const layer = inkSurfaceLayer(sourceCanvas, size);
+    const parchment = parchmentRendererRef.current?.available ? parchmentRendererRef.current : null;
+    const text = textRendererRef.current?.available ? textRendererRef.current : null;
+    const width = Math.max(1, Math.round(size.width));
+    const height = Math.max(1, Math.round(size.height));
+    const blank = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      return canvas;
+    };
+    const copied = (source: CanvasImageSource) => {
+      const canvas = blank();
+      canvas.getContext("2d")?.drawImage(source, 0, 0, width, height);
+      return canvas;
+    };
+    /** The page's own pass: pores drink the ink, grooves darken it. */
+    const absorbed = (canvas: HTMLCanvasElement) => {
+      const context = canvas.getContext("2d");
+      if (!context) return canvas;
+      context.save();
+      context.globalCompositeOperation = "destination-out";
+      context.drawImage(layer.absorption, 0, 0, width, height);
+      context.globalCompositeOperation = "source-atop";
+      context.globalAlpha = 0.78;
+      context.drawImage(layer.grooves, 0, 0, width, height);
+      context.restore();
+      return canvas;
+    };
+    const state = visualRef.current;
+
+    // Desk: the table and the shadow the paper casts on it.
+    const desk = copied(deskLayer(sourceCanvas, size));
+    const deskContext = desk.getContext("2d");
+    if (deskContext) {
+      deskContext.save();
+      deskContext.shadowColor = "rgba(0,0,0,.62)";
+      deskContext.shadowBlur = size.width < 700 ? 16 : 30;
+      deskContext.shadowOffsetX = size.width < 700 ? 2 : 7;
+      deskContext.shadowOffsetY = size.width < 700 ? 8 : 16;
+      deskContext.fillStyle = "#1a100b";
+      deskContext.fill(paperPath(width, height));
+      deskContext.restore();
+    }
+    const vellum = copied(layer.albedo);
+
+    // Fibres: a solid coat of the page's ink, put through the page's pass.
+    const fibres = blank();
+    const fibreContext = fibres.getContext("2d");
+    if (fibreContext) {
+      fibreContext.save();
+      fibreContext.clip(paperPath(width, height));
+      // Lighter than the page's ink, so the sheets under it still show.
+      fibreContext.fillStyle = "rgba(45, 28, 19, .7)";
+      fibreContext.fillRect(0, 0, width, height);
+      fibreContext.restore();
+      absorbed(fibres);
+    }
+    await nextFrame();
+
+    // Relief: the same shader over plain grey paper and no ink, so only the
+    // light and shadow of the paper's height remain.
+    let relief: HTMLCanvasElement | null = null;
+    if (parchment) {
+      // One frame over the textures already on the GPU, with plain paper and
+      // no ink: nothing is uploaded for it, and the page's next frame sets
+      // its own effects again.
+      const frame = parchment.renderEffects({ plainPaper: true, withoutInk: true });
+      if (frame) relief = copied(frame);
+    }
+    await nextFrame();
+
+    // Lettering and ornaments: the page painted with nothing but its own
+    // content. The glyphs still go to their own buffer but not into the ink,
+    // so the ink holds the drawings alone. (Taking the glyphs out afterwards
+    // leaves a trace: the type is laid at less than full opacity.)
+    const clean: VisualState = {
+      ...state,
+      scorch: 1,
+      palimpsest: { from: state.active, to: state.active, progress: 0 },
+      magicPhase: 0,
+      awakened: false,
+      points: [],
+      ritualStrokes: [],
+      marks: [],
+      draining: { marks: [], strength: 0 },
+      ritual: { stage: "idle", sigil: null, mechanismPhase: 0, guideOpacity: 0 },
+    };
+    paintScene(sourceCanvas, size, clean, content, locale, text, parchment, { omitLettering: true, inkOnly: true });
+    const lettering = text ? copied(layer.glyph) : null;
+    const ornaments = copied(layer.canvas);
+    paint();
+    // The clean folio's writing, kept on a copy for placing the circle
+    // invitation later; by then the page has long had its own ink back.
+    const written = blank();
+    const writtenContext = written.getContext("2d");
+    if (writtenContext) {
+      writtenContext.drawImage(ornaments, 0, 0);
+      if (lettering) writtenContext.drawImage(lettering, 0, 0);
+    }
+    await nextFrame();
+
+    // Sigil: the octagram and its words, settled.
+    const sigil = blank();
+    const sigilContext = sigil.getContext("2d");
+    if (sigilContext && state.ritual.sigil) {
+      drawMagic(sigilContext, width, height, state.cast, 1, locale, [], { ...state.ritual, mechanismPhase: 1, guideOpacity: 1 });
+    }
+
+    // The reader's ink: their circle, the traced chords and any marks left.
+    const readerInk = blank();
+    const readerContext = readerInk.getContext("2d");
+    if (readerContext) {
+      [...state.marks, ...readerStrokes].forEach((stroke) => drawInkStroke(readerContext, stroke));
+      absorbed(readerInk);
+    }
+    await nextFrame();
+
+    // Light: the tracing light at one moment of its circuit, and the two
+    // invitations scorched where the page would put them. The circle's place
+    // is found later, by finishLight, when nothing is animating.
+    const light = blank();
+    const lightContext = light.getContext("2d");
+    const scratch = blank();
+    const scratchContext = scratch.getContext("2d", { willReadFrequently: true });
+    const scorchOntoLight = (mark: ScorchHintMark | null) => {
+      if (!mark || !lightContext || !scratchContext) return false;
+      renderScorchHintMark(scratchContext, mark, { front: 1 + 1 / 0.24, gain: 1 / 0.24, hold: HINT_HOLD, sinking: false });
+      // The overlay multiplies the paper; on its own sheet, white is nothing.
+      const x = Math.round(mark.box.x);
+      const y = Math.round(mark.box.y);
+      const image = scratchContext.getImageData(x, y, mark.pixelWidth, mark.pixelHeight);
+      const pixels = image.data;
+      for (let index = 0; index < pixels.length; index += 4) {
+        const darkest = Math.min(pixels[index], pixels[index + 1], pixels[index + 2]);
+        pixels[index + 3] = 255 - darkest;
+      }
+      scratchContext.putImageData(image, x, y);
+      lightContext.drawImage(scratch, x, y, mark.pixelWidth, mark.pixelHeight, x, y, mark.pixelWidth, mark.pixelHeight);
+      return true;
+    };
+    if (lightContext && state.ritual.sigil) drawTracingHint(lightContext, width, height, state.ritual.sigil, 0.31, layer, false);
+    const arrow = scrollArrowPlacement(size);
+    scorchOntoLight(scrollArrowMark(arrow.centerX, arrow.tipY, arrow.length, 1, height));
+    let lightFinished = false;
+    const finishLight = () => {
+      if (lightFinished) return false;
+      lightFinished = true;
+      const spot = findOpenVellum(written, size, [
+        { x: arrow.centerX - 44, y: arrow.tipY - arrow.length - 22, width: 88, height: arrow.length + 44 },
+      ]);
+      return spot ? scorchOntoLight(drawCircleMark(spot.x, spot.y, spot.radius, 1, height)) : false;
+    };
+
+    const composite = copied(sourceCanvas);
+    const litComposite = copied(sourceCanvas);
+    // The page keeps moving after this (the mechanism opens for two seconds),
+    // so the verso takes the composite again at the moment it turns: once
+    // plain, and once with the overlays the octagram is drawing on as the
+    // reader sees them (the toasted skin multiplied in, the glow over it).
+    const retakeComposite = () => {
+      const context = composite.getContext("2d");
+      if (context) {
+        context.clearRect(0, 0, width, height);
+        context.drawImage(sourceCanvas, 0, 0, width, height);
+      }
+      const lit = litComposite.getContext("2d");
+      if (!lit) return;
+      lit.globalCompositeOperation = "source-over";
+      lit.clearRect(0, 0, width, height);
+      lit.drawImage(sourceCanvas, 0, 0, width, height);
+      const scorchOverlay = scorchHintCanvasRef.current;
+      if (scorchOverlay) {
+        lit.globalCompositeOperation = "multiply";
+        lit.drawImage(scorchOverlay, 0, 0, width, height);
+        lit.globalCompositeOperation = "destination-in";
+        lit.drawImage(sourceCanvas, 0, 0, width, height);
+        lit.globalCompositeOperation = "source-over";
+      }
+      const glowOverlay = hintCanvasRef.current;
+      if (glowOverlay) lit.drawImage(glowOverlay, 0, 0, width, height);
+    };
+    const octagram = state.ritual.sigil;
+    return {
+      width,
+      height,
+      desk,
+      vellum,
+      relief,
+      fibres,
+      lettering,
+      ornaments,
+      sigil,
+      readerInk,
+      light,
+      composite,
+      finishLight,
+      octagram: octagram ? { x: octagram.x, y: octagram.y, radius: octagram.radius } : null,
+      retakeComposite,
+      litComposite,
+    };
+  };
+
+  /**
+   * What the verso reads: the page's own buffers and renderers, handed over
+   * as they are. Its re-renders go through the renderer the page uses; the
+   * page's next paint restores the page's own values.
+   */
+  const versoPipelineFor = (sourceCanvas: HTMLCanvasElement, readerStrokes: InkPoint[][]): VersoPipeline => {
+    const layer = inkSurfaceLayer(sourceCanvas, sizeRef.current);
+    const parchment = parchmentRendererRef.current?.available ? parchmentRendererRef.current : null;
+    const text = textRendererRef.current?.available ? textRendererRef.current : null;
+    let scorchCopiesFresh = false;
+    return {
+      visualLayers: buildVisualLayers(sourceCanvas, readerStrokes),
+      screen: sourceCanvas,
+      photo: vellumTexture?.complete && vellumTexture.naturalWidth > 0 ? vellumTexture : null,
+      albedo: layer.albedo,
+      height: layer.surface,
+      absorption: layer.absorption,
+      capillary: layer.capillary,
+      grooves: layer.grooves,
+      glyph: text ? layer.glyph : null,
+      ink: layer.canvas,
+      scorchSoft: layer.scorchSoft,
+      scorchHaze: layer.scorchHaze,
+      renderSurface: parchment
+        ? (effects) => {
+            // The scorch reads soft copies of the ink; refresh them once
+            // before the first frame that needs them.
+            if ((effects.scorch ?? 1) < 1 && !scorchCopiesFresh) {
+              updateScorchSources(layer);
+              scorchCopiesFresh = true;
+              return parchment.renderFrame(sizeRef.current, {
+                albedo: layer.albedo,
+                height: layer.surface,
+                ink: layer.canvas,
+                scorchSoft: layer.scorchSoft,
+                scorchHaze: layer.scorchHaze,
+              }, effects);
+            }
+            return parchment.renderEffects(effects);
+          }
+        : null,
+      inspectSurface: parchment ? () => parchment.inspect() : null,
+      setSurfaceTiming: parchment ? (enabled) => parchment.setTiming(enabled) : null,
+      inspectText: text ? () => text.inspect() : null,
+    };
+  };
+
   const pointFromEvent = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -5599,6 +5575,8 @@ export function CanvasGrimoireExperience({
     }
     scheduleDrain();
     if (ritual.stage === "summoned" && ritual.sigil) {
+      const traced = canvasRef.current ? INK_SURFACE_LAYERS.get(canvasRef.current) : undefined;
+      if (traced) markHintLightInkStale(traced);
       if (lengthRef.current >= 8 && points.length >= 2) {
         visualRef.current.ritualStrokes = [...visualRef.current.ritualStrokes, points];
       } else if (pool) {
@@ -5614,28 +5592,15 @@ export function CanvasGrimoireExperience({
       }
       cancelTracingHint();
       const completedStrokes = visualRef.current.ritualStrokes;
-      setVersoTrace(completedStrokes.flatMap((stroke) => stroke.map((point) => ({
-        x: point.x / Math.max(1, size.width),
-        y: point.y / Math.max(1, size.height),
-      }))));
       const sourceCanvas = canvasRef.current;
-      if (sourceCanvas) {
-        const sources = inkSurfaceLayer(sourceCanvas, size);
-        setVersoSources({
-          albedo: sources.albedo,
-          height: sources.surface,
-          ink: sources.canvas,
-          absorption: sources.absorption,
-          glyph: textRendererRef.current?.available ? sources.glyph : null,
-        });
-      }
+      if (sourceCanvas) setVersoPipeline(versoPipelineFor(sourceCanvas, [circleStrokeRef.current, ...completedStrokes]));
       visualRef.current.points = [];
       visualRef.current.ritualStrokes = [];
       visualRef.current.magicPhase = 1;
       visualRef.current.awakened = true;
       visualRef.current.ritual = { ...ritual, stage: "unsealed", mechanismPhase: 0, guideOpacity: 1 };
       setAnnouncement(COPY[locale].mechanismOpen);
-      playRitualBurst(ritual.sigil, "unseal");
+      playSigilActivation(ritual.sigil);
       openVerso();
       if (reducedMotionRef.current) {
         visualRef.current.ritual.mechanismPhase = 1;
@@ -5662,6 +5627,7 @@ export function CanvasGrimoireExperience({
     const centroid = points.reduce((sum, point) => ({ x: sum.x + point.x, y: sum.y + point.y }), { x: 0, y: 0 });
     const serial = visualRef.current.cast.serial + 1;
     const circle = circleFromGesture(points, size.width, size.height, serial);
+    if (circle) circleStrokeRef.current = points.map((point) => ({ ...point }));
     const cast = {
       x: circle?.x ?? centroid.x / points.length / Math.max(1, size.width),
       y: circle?.y ?? centroid.y / points.length / Math.max(1, size.height),
@@ -5679,7 +5645,14 @@ export function CanvasGrimoireExperience({
       circleLearnedRef.current = true;
       // The circle stands alone: the vellum takes back the earlier marks.
       drainMarks(false);
-      playRitualBurst(circle, "summon");
+      playRitualBurst(circle);
+      // The verso needs a WebGL context of its own. Creating one waits on the
+      // GPU, which during the final burst is busy with the page's frames, so
+      // it is made in a quiet moment while the octagram is being traced.
+      window.setTimeout(() => {
+        const whenIdle = window.requestIdleCallback ?? ((callback: () => void) => window.setTimeout(callback, 0));
+        whenIdle(() => void prepareVersoRenderer());
+      }, 2400);
     }
     const fadeGuideThenTrace = () => {
       if (!circle) return;
@@ -5848,13 +5821,9 @@ export function CanvasGrimoireExperience({
             phase={versoPhase}
             locale={locale}
             activeChapter={active}
-            surfaceCanvas={canvasRef.current}
-            albedoCanvas={versoSources?.albedo ?? null}
-            heightCanvas={versoSources?.height ?? null}
-            inkCanvas={versoSources?.ink ?? null}
-            absorptionCanvas={versoSources?.absorption ?? null}
-            glyphCanvas={versoSources?.glyph ?? null}
-            trace={versoTrace}
+            pipeline={versoPipeline}
+            turnAt={VERSO_TURN_AT}
+            onPrimed={handleVersoPrimed}
             onReturn={returnToSurface}
           />
         )}

@@ -32,6 +32,44 @@ export type ParchmentSurfaceEffects = {
   mechanismCenter?: { x: number; y: number };
   /** The opening scorch: 0 is the blank page, 1 the settled ink. */
   scorch?: number;
+  /**
+   * The material constants below are fixed for the page. The verso's live
+   * inspector overrides them for one frame at a time; an omitted value always
+   * falls back to the page's own, so nothing an override sets can persist.
+   */
+  displacement?: number;
+  reliefStrength?: number;
+  inkDepth?: number;
+  /** Direction towards the light, in surface space; the shader normalizes it. */
+  light?: { x: number; y: number; z: number };
+  /**
+   * The verso's layer of relief: the same frame over plain grey paper with
+   * the ink left out, drawn from the textures already on the GPU.
+   */
+  plainPaper?: boolean;
+  withoutInk?: boolean;
+};
+
+/** The page's material constants, shared with the verso's inspector. */
+export const PARCHMENT_DEFAULTS = {
+  displacement: 0.062,
+  reliefStrength: 3.15,
+  inkDepth: 0.052,
+  light: { x: -0.46, y: 0.58, z: 0.82 },
+} as const;
+
+/** What the verso's inspector can read from the running renderer. */
+export type ParchmentInspection = {
+  shader: { vertex: string; fragment: string };
+  uniforms: Record<string, number | readonly number[]>;
+  geometry: { segmentsX: number; segmentsY: number; vertices: number; triangles: number };
+  output: { width: number; height: number; dpr: number };
+  renderer: { calls: number; triangles: number; textures: number; geometries: number; programs: number };
+  capabilities: { webgl2: boolean; maxTextureSize: number; precision: string };
+  /** Unmasked GPU name when the browser exposes it to the page. */
+  gpu: string | null;
+  /** The last measured GPU time of one surface frame, when the browser can time the GPU. */
+  gpuTimeMs: number | null;
 };
 
 export type PhysicalParchmentRendererOptions = {
@@ -56,6 +94,9 @@ type SurfaceUniforms = {
   uMechanismCenter: { value: import("three").Vector2 };
   uScorch: { value: number };
   uAspect: { value: number };
+  uLight: { value: import("three").Vector3 };
+  uPlainPaper: { value: number };
+  uInkPresence: { value: number };
 };
 
 const VERTEX_SHADER = /* glsl */ `
@@ -64,6 +105,7 @@ const VERTEX_SHADER = /* glsl */ `
   uniform sampler2D uInk;
   uniform float uDisplacement;
   uniform float uInkDepth;
+  uniform float uInkPresence;
   uniform float uPalimpsest;
   uniform float uMechanism;
   uniform vec2 uMechanismCenter;
@@ -71,7 +113,7 @@ const VERTEX_SHADER = /* glsl */ `
   void main() {
     vSurfaceUv = uv;
     vec4 heightSample = texture2D(uHeight, uv);
-    float ink = texture2D(uInk, uv).a;
+    float ink = texture2D(uInk, uv).a * uInkPresence;
     float combinedHeight = heightSample.r - ink * uInkDepth;
     vec3 displaced = position;
     displaced.z += (combinedHeight - 0.5) * uDisplacement * heightSample.a;
@@ -99,6 +141,12 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform float uInkDepth;
   uniform float uScorch;
   uniform float uAspect;
+  uniform vec3 uLight;
+  uniform float uPlainPaper;
+  uniform float uInkPresence;
+
+  // rgb(204, 199, 190) in linear colour, as the albedo texture is sampled.
+  const vec3 PLAIN_PAPER = vec3(0.6038, 0.5711, 0.5149);
 
   float paperHeightAt(vec2 uv, float fallbackHeight) {
     vec4 paper = texture2D(uHeight, clamp(uv, vec2(0.0), vec2(1.0)));
@@ -143,6 +191,7 @@ const FRAGMENT_SHADER = /* glsl */ `
     if (paperMask <= 0.001) discard;
 
     vec4 inkSample = texture2D(uInk, vSurfaceUv);
+    inkSample.a *= uInkPresence;
     float sharpInk = clamp(inkSample.a, 0.0, 1.0);
     // The opening scorch. Heat from behind the skin browns it where the
     // writing will be, the stain tightens into the strokes, and the ink takes
@@ -178,7 +227,9 @@ const FRAGMENT_SHADER = /* glsl */ `
       combinedGradientY * uReliefStrength,
       1.0
     ));
-    vec3 fixedLight = normalize(vec3(-0.46, 0.58, 0.82));
+    // Normalized here, as the constant it replaced was, so the page renders
+    // exactly as before unless the verso moves the light.
+    vec3 fixedLight = normalize(uLight);
     vec3 halfVector = normalize(fixedLight + vec3(0.0, 0.0, 1.0));
     float diffuse = clamp(dot(surfaceNormal, fixedLight), -0.18, 1.0);
     float grazing = pow(1.0 - max(surfaceNormal.z, 0.0), 2.0);
@@ -187,7 +238,7 @@ const FRAGMENT_SHADER = /* glsl */ `
     float localSlope = length(vec2(combinedGradientX, combinedGradientY));
     float microOcclusion = clamp(1.0 - localSlope * 3.6, 0.76, 1.0);
 
-    vec3 paperColor = texture2D(uAlbedo, vSurfaceUv).rgb;
+    vec3 paperColor = mix(texture2D(uAlbedo, vSurfaceUv).rgb, PLAIN_PAPER, uPlainPaper);
     float paperLight = 0.78 + diffuse * 0.24 - grazing * 0.06;
     vec3 color = paperColor * paperLight * microOcclusion + paperSpecular;
 
@@ -240,6 +291,9 @@ export class PhysicalParchmentRenderer {
   private contextLost = false;
   private shaderFailed = false;
   private hasSources = false;
+  private timing = false;
+  private timerQueries: WebGLQuery[] = [];
+  private gpuTimeMs: number | null = null;
 
   private readonly handleContextLost = (event: Event) => {
     event.preventDefault();
@@ -281,14 +335,19 @@ export class PhysicalParchmentRenderer {
       uScorchSoft: { value: scorchSoft },
       uScorchHaze: { value: scorchHaze },
       uTexel: { value: new three.Vector2(0.5, 0.5) },
-      uDisplacement: { value: 0.062 },
-      uReliefStrength: { value: 3.15 },
-      uInkDepth: { value: 0.052 },
+      uDisplacement: { value: PARCHMENT_DEFAULTS.displacement },
+      uReliefStrength: { value: PARCHMENT_DEFAULTS.reliefStrength },
+      uInkDepth: { value: PARCHMENT_DEFAULTS.inkDepth },
       uPalimpsest: { value: 0 },
       uMechanism: { value: 0 },
       uMechanismCenter: { value: new three.Vector2(0.5, 0.5) },
       uScorch: { value: 1 },
       uAspect: { value: 1 },
+      uLight: {
+        value: new three.Vector3(PARCHMENT_DEFAULTS.light.x, PARCHMENT_DEFAULTS.light.y, PARCHMENT_DEFAULTS.light.z),
+      },
+      uPlainPaper: { value: 0 },
+      uInkPresence: { value: 1 },
     };
 
     this.renderer = new three.WebGLRenderer({
@@ -373,14 +432,137 @@ export class PhysicalParchmentRenderer {
     if (sources.scorchHaze) updateTexture(this.uniforms.uScorchHaze.value, sources.scorchHaze, true);
     const dimensions = imageSourceDimensions(sources.height);
     this.uniforms.uTexel.value.set(1 / dimensions.width, 1 / dimensions.height);
+    this.applyEffects(effects);
+    this.hasSources = true;
+    this.timedRender();
+    return this.canvas;
+  }
+
+  /**
+   * Renders again over the textures already on the GPU with other effects.
+   * The verso's inspector uses it to move a uniform without re-uploading the
+   * page; like renderScorch it waits for the first full frame.
+   */
+  renderEffects(effects: ParchmentSurfaceEffects): HTMLCanvasElement | null {
+    if (!this.hasFrame) return null;
+    this.applyEffects(effects);
+    this.timedRender();
+    return this.canvas;
+  }
+
+  /** Times each surface frame on the GPU, where the browser allows it. */
+  setTiming(enabled: boolean): void {
+    this.timing = enabled;
+    if (!enabled) this.releaseTimerQueries();
+  }
+
+  /** A snapshot of the running renderer, read rather than restated. */
+  inspect(): ParchmentInspection {
+    const gl = this.renderer.getContext();
+    this.collectTimerQueries();
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    const gpu = debug
+      ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL))
+      : String(gl.getParameter(gl.RENDERER) ?? "") || null;
+    const parameters = this.geometry.parameters;
+    const light = this.uniforms.uLight.value;
+    const texel = this.uniforms.uTexel.value;
+    const info = this.renderer.info;
+    return {
+      shader: { vertex: VERTEX_SHADER, fragment: FRAGMENT_SHADER },
+      uniforms: {
+        uDisplacement: this.uniforms.uDisplacement.value,
+        uReliefStrength: this.uniforms.uReliefStrength.value,
+        uInkDepth: this.uniforms.uInkDepth.value,
+        uScorch: this.uniforms.uScorch.value,
+        uPalimpsest: this.uniforms.uPalimpsest.value,
+        uMechanism: this.uniforms.uMechanism.value,
+        uAspect: this.uniforms.uAspect.value,
+        uLight: [light.x, light.y, light.z],
+        uTexel: [texel.x, texel.y],
+      },
+      geometry: {
+        segmentsX: parameters.widthSegments,
+        segmentsY: parameters.heightSegments,
+        vertices: this.geometry.attributes.position.count,
+        triangles: (this.geometry.index?.count ?? 0) / 3,
+      },
+      output: { width: this.canvas.width, height: this.canvas.height, dpr: this.dpr },
+      renderer: {
+        calls: info.render.calls,
+        triangles: info.render.triangles,
+        textures: info.memory.textures,
+        geometries: info.memory.geometries,
+        programs: info.programs?.length ?? 0,
+      },
+      capabilities: {
+        webgl2: this.renderer.capabilities.isWebGL2,
+        maxTextureSize: this.renderer.capabilities.maxTextureSize,
+        precision: this.renderer.capabilities.precision,
+      },
+      gpu,
+      gpuTimeMs: this.gpuTimeMs,
+    };
+  }
+
+  private applyEffects(effects: ParchmentSurfaceEffects) {
     this.uniforms.uPalimpsest.value = Math.max(0, Math.min(1, effects.palimpsest ?? 0));
     this.uniforms.uMechanism.value = Math.max(0, Math.min(1, effects.mechanism ?? 0));
     const center = effects.mechanismCenter ?? { x: 0.5, y: 0.5 };
     this.uniforms.uMechanismCenter.value.set(center.x, 1 - center.y);
     this.uniforms.uScorch.value = Math.max(0, Math.min(1, effects.scorch ?? 1));
-    this.hasSources = true;
+    this.uniforms.uDisplacement.value = effects.displacement ?? PARCHMENT_DEFAULTS.displacement;
+    this.uniforms.uReliefStrength.value = effects.reliefStrength ?? PARCHMENT_DEFAULTS.reliefStrength;
+    this.uniforms.uInkDepth.value = effects.inkDepth ?? PARCHMENT_DEFAULTS.inkDepth;
+    const light = effects.light ?? PARCHMENT_DEFAULTS.light;
+    this.uniforms.uLight.value.set(light.x, light.y, light.z);
+    this.uniforms.uPlainPaper.value = effects.plainPaper ? 1 : 0;
+    this.uniforms.uInkPresence.value = effects.withoutInk ? 0 : 1;
+  }
+
+  private timedRender() {
+    const gl = this.renderer.getContext();
+    const timer = this.timing && isWebGL2(gl) ? gl.getExtension("EXT_disjoint_timer_query_webgl2") : null;
+    if (!timer || !isWebGL2(gl)) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    this.collectTimerQueries();
+    const query = gl.createQuery();
+    if (!query) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
     this.renderer.render(this.scene, this.camera);
-    return this.canvas;
+    gl.endQuery(timer.TIME_ELAPSED_EXT);
+    this.timerQueries.push(query);
+  }
+
+  /** Reads the GPU times that have arrived; a disjoint period invalidates them. */
+  private collectTimerQueries() {
+    const gl = this.renderer.getContext();
+    if (!isWebGL2(gl) || this.timerQueries.length === 0) return;
+    const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2");
+    if (!timer) return;
+    const disjoint = Boolean(gl.getParameter(timer.GPU_DISJOINT_EXT));
+    while (this.timerQueries.length > 0) {
+      const query = this.timerQueries[0];
+      if (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) break;
+      if (!disjoint) this.gpuTimeMs = Number(gl.getQueryParameter(query, gl.QUERY_RESULT)) / 1e6;
+      gl.deleteQuery(query);
+      this.timerQueries.shift();
+    }
+    while (this.timerQueries.length > 6) {
+      const stale = this.timerQueries.shift();
+      if (stale) gl.deleteQuery(stale);
+    }
+  }
+
+  private releaseTimerQueries() {
+    const gl = this.renderer.getContext();
+    if (isWebGL2(gl)) this.timerQueries.forEach((query) => gl.deleteQuery(query));
+    this.timerQueries = [];
   }
 
   /**
@@ -398,6 +580,7 @@ export class PhysicalParchmentRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseTimerQueries();
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     this.scene.remove(this.mesh);
@@ -462,6 +645,10 @@ function updateTexture(
     texture.image = source;
   }
   if (changed || mutable) texture.needsUpdate = true;
+}
+
+function isWebGL2(gl: WebGLRenderingContext | WebGL2RenderingContext): gl is WebGL2RenderingContext {
+  return typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
 }
 
 function createPlaceholderCanvas() {
