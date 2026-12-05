@@ -14,7 +14,7 @@
     "react": "latest",
     "react-dom": "latest",
     "three": "0.187.0",
-    "troika-three-text": "0.53.1"
+    "troika-three-text": "0.54.0"
   },
   "devDependencies": {
     "@astrojs/check": "latest",
